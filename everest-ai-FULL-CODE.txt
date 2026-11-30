@@ -1,0 +1,2014 @@
+THE MT. EVEREST AI - FULL BACKEND CODE (owner: OLI SANTOSH)
+Each file starts with a line: ===== FILE: path =====
+Create each file with exactly that path and the text that follows it, up to the next ===== FILE line.
+Secrets are placeholders. Put real keys only in your host's environment settings.
+
+
+===== FILE: package.json =====
+{
+  "name": "everest-ai-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Backend for THE MT. EVEREST AI: accounts, Stripe subscriptions, AI quota enforcement, owner dashboard",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/server.js",
+    "migrate": "node src/migrate.js",
+    "stripe:setup": "node scripts/stripe-setup.js",
+    "make-admin": "node scripts/make-admin.js",
+    "reset-2fa": "node scripts/reset-2fa.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.6",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.4.0",
+    "helmet": "^7.1.0",
+    "pg": "^8.12.0",
+    "stripe": "^16.12.0"
+  }
+}
+
+===== FILE: .env.example =====
+# Copy to .env for local use. In production set these in your host's secret/environment settings.
+# NEVER commit real values. NEVER paste real keys into chat or frontend code.
+
+NODE_ENV=development
+PORT=3000
+# Public https URL of this backend (used for Stripe redirects). Example: https://everest-ai.example.com
+APP_URL=http://localhost:3000
+
+DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/DBNAME
+# Set to true if your database host requires SSL (most hosted Postgres does)
+DATABASE_SSL=false
+
+# Stripe. Start with TEST keys (sk_test_...). Live keys only after the go-live checklist in README.md
+STRIPE_SECRET_KEY=sk_test_REPLACE_ME
+STRIPE_WEBHOOK_SECRET=whsec_REPLACE_ME
+
+# AI tutor (optional). Without these the AI endpoints answer "AI is not configured".
+ANTHROPIC_API_KEY=REPLACE_ME
+ANTHROPIC_MODEL=claude-sonnet-5-5
+
+# 64 hexadecimal characters (0-9, a-f). Encrypts administrator 2FA secrets at rest. Generate with: openssl rand -hex 32
+# (or any password generator set to 64 hex characters). Keep it secret; changing it invalidates enrolled 2FA.
+TOTP_ENC_KEY=REPLACE_WITH_64_HEX_CHARACTERS
+
+SESSION_DAYS=14
+
+===== FILE: .gitignore =====
+node_modules
+.env
+*.log
+
+===== FILE: Dockerfile =====
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --omit=dev
+COPY . .
+ENV NODE_ENV=production
+EXPOSE 3000
+CMD ["sh", "-c", "npm run migrate && npm start"]
+
+===== FILE: render.yaml =====
+# OPTIONAL Render "Blueprint". UNVERIFIED: written from memory and never run. Check Render's current docs for
+# valid plan names and pricing before using it, or ignore this file and follow the manual steps in README.md.
+databases:
+  - name: everest-db
+    databaseName: everest
+    user: everest
+    plan: basic-256mb
+services:
+  - type: web
+    name: everest-ai
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: everest-db
+          property: connectionString
+      - key: APP_URL            # set to https://<your-service>.onrender.com after the first deploy
+        sync: false
+      - key: STRIPE_SECRET_KEY  # enter in the Render dashboard, never in this file
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: TOTP_ENC_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ANTHROPIC_MODEL
+        value: claude-sonnet-5-5
+
+===== FILE: README.md =====
+# THE MT. EVEREST AI: backend
+
+Owner: **OLI SANTOSH**
+
+Accounts, Stripe subscriptions (credit and debit cards), server-verified premium access, a quota-enforced AI tutor,
+cross-device progress sync, and a private owner dashboard that shows real Stripe data.
+
+> **Status: written and unit-tested in isolation, never run against real Stripe, a real database, or a browser.**
+> See "What is tested and what is not" before going live. Follow the Stripe **test mode** steps first.
+
+---
+
+## 1. Read this first: how this connects to your Claude Artifact
+
+A published Claude Artifact **cannot call this backend**. Its content-security policy blocks network requests to any
+other site, and a page that runs entirely in the browser can never enforce paid access safely (anyone can edit it).
+
+So the design is:
+
+| Piece | Where it lives | Enforced by |
+|---|---|---|
+| Study app (your existing app) | `public/app.html` on **your** domain | Server for plan + AI limits |
+| Sign in / pricing / checkout | `public/index.html`, `public/pricing.html` | Stripe + server |
+| Owner dashboard | `public/admin.html` | Server (admin flag in database) |
+| Claude Artifact (existing link) | claude.ai | Nothing. Treat it as a free demo |
+
+`public/app.html` is your current app plus a small "backend mode" script at the end. In backend mode the app:
+- reads your **plan from the server** (`/api/me`), never from local state;
+- sends AI tutor and AI quiz requests to **`/api/ai`**, where the server enforces plan limits and daily quotas;
+- syncs progress to your account (`/api/progress`);
+- sends "upgrade" buttons to `/pricing.html`.
+
+**What is and is not enforced.** Server-enforced: the plan, AI daily quota, maximum quiz length, and all payment/admin data.
+Not enforceable (they run in the browser): purely local features such as "add your own flashcards". The app hides them
+for free users, but a technical user could re-enable them locally. That is harmless (it is their own data), but do not
+treat those as protected. If you want custom cards protected, they would have to be stored and served by the server.
+
+**Link your Artifact to the paid app (do this last):** in the Artifact conversation, ask Claude:
+"Replace the Plans card so it shows a button linking to https://YOUR-DOMAIN/pricing.html and say the full version with
+accounts and payments lives there." Use a plain link. Do not try to make the Artifact call the backend.
+
+---
+
+## 2. Prices (single source of truth: `src/plans.js`)
+
+| Plan | Monthly | Yearly | AI messages/day | Max AI quiz | Own flashcards |
+|---|---|---|---|---|---|
+| Free Explorer | $0 | $0 | 10 | 5 | no |
+| Pro | $1.99 | $19.99 | 40 | 10 | yes |
+| Ultra | $2.99 | $29.99 | 120 | 20 | yes |
+| MAX | $4.99 | $49.99 | unlimited (9999) | 50 | yes |
+
+`npm run stripe:setup` creates Stripe Prices from this file. At checkout the server compares the Stripe price with
+`plans.js` and refuses to sell if they differ, so the app, backend and Stripe cannot silently drift apart.
+To change a price: edit `src/plans.js`, run `npm run stripe:setup` again (it creates a new price and moves the lookup key),
+update the numbers in the Artifact if it shows them. Existing subscribers keep their old price.
+
+---
+
+## 3. What you need (accounts)
+
+1. **Stripe account** (https://dashboard.stripe.com). Payouts require identity and bank verification; availability depends on your country.
+2. **A host** that runs Node 20+ and a **PostgreSQL** database. Examples: Render, Railway, Fly.io. The included `Dockerfile` works anywhere.
+3. **A domain or the host's https URL.** Stripe webhooks need a public https address.
+4. **(Optional) Anthropic API key** for the AI tutor and quizzes. Without it, `/api/ai` returns "AI is not configured".
+
+Secrets are set **only** in your host's environment settings (or a local `.env` that is never committed). Never put them in the
+frontend, the Artifact, or chat.
+
+> **A computer is needed for the first setup.** Installing, running the migrations and creating the Stripe webhook are
+> not practical from a phone. Afterwards, the website, owner dashboard and Stripe's mobile app all work from a phone.
+>
+> **Upgrading from the first version of this backend?** Add `TOTP_ENC_KEY` to your environment, redeploy (the Dockerfile runs
+> `npm run migrate`, which applies the new `002_security.sql`), and add the three dispute events to your Stripe webhook.
+
+### Environment variables (see `.env.example`)
+
+| Variable | Meaning |
+|---|---|
+| `APP_URL` | Public https URL of this server, no trailing slash |
+| `DATABASE_URL` | Postgres connection string |
+| `DATABASE_SSL` | `true` if your database requires SSL |
+| `STRIPE_SECRET_KEY` | `sk_test_...` first, `sk_live_...` later |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_...` from the webhook endpoint (or Stripe CLI) |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional AI tutor; set the model name you have access to |
+| `TOTP_ENC_KEY` | **Required.** 64 hex characters; encrypts administrator 2FA secrets in the database. Generate with `openssl rand -hex 32` or a password generator set to 64 hex characters |
+| `SESSION_DAYS` | Login session length (default 14) |
+| `NODE_ENV` | `production` in production (enables secure cookies) |
+
+---
+
+## 4. Run locally in Stripe TEST mode
+
+```bash
+npm install
+cp .env.example .env            # then edit .env with your TEST keys and a local Postgres URL
+npm run migrate                 # creates the tables
+npm run stripe:setup            # creates the 3 products and 6 prices in your Stripe TEST account
+npm test                        # unit tests (no database or Stripe needed)
+npm start                       # http://localhost:3000
+```
+
+In a second terminal install the Stripe CLI (https://stripe.com/docs/stripe-cli), then:
+
+```bash
+stripe login
+stripe listen --forward-to localhost:3000/api/stripe/webhook
+```
+The CLI prints a signing secret starting with `whsec_`. Put it in `.env` as `STRIPE_WEBHOOK_SECRET` and restart.
+
+### Make your account the owner/admin
+1. Open http://localhost:3000, **Create account** with the email you want to own the dashboard.
+2. Run: `npm run make-admin -- you@example.com`
+3. Open `/admin.html`. The first time, the dashboard makes you **set up two-factor authentication**: tap *Start setup*, add the shown key to an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password...) using "enter a setup key", then type the 6-digit code. After that you enter a fresh code once every 12 hours. Nobody else can load dashboard data: every `/api/admin/*` route checks the admin flag **and** a recent 2FA code on the server.
+4. Lost your phone? Run `npm run reset-2fa -- you@example.com` (needs server/database access), then enrol again.
+
+Register your owner account **immediately** after first deploy, before sharing the URL, then run `make-admin`.
+There is no email verification and no way to become admin except that command.
+
+### Test a payment (test mode only)
+1. Go to `/pricing.html`, choose Pro, **Subscribe with card**.
+2. On Stripe's page use card `4242 4242 4242 4242`, any future expiry, any CVC, any ZIP.
+3. You return to `/pricing.html?status=success`; the page polls until the webhook activates the plan (a few seconds).
+4. Open `/admin.html`: the payment, customer and subscription appear (real Stripe test data).
+5. Failed payment: use `4000 0000 0000 0341` (attaches, then declines on renewal) or a declined card `4000 0000 0000 0002`.
+6. Refund: in the Stripe dashboard open the payment and refund it; the dashboard's "Refunds" updates after `charge.refunded`.
+7. Cancel: on `/pricing.html` click **Manage billing** (Stripe portal) and cancel.
+
+Enable the portal once: Stripe Dashboard (test mode) > Settings > Billing > Customer portal > turn on cancellations and payment method updates > Save.
+
+---
+
+## 5. Deploy (example: Render)
+
+1. Push this folder to a **private** GitHub repo (`.env` is git-ignored).
+2. Render: **New > PostgreSQL** (note the Internal/External Database URL).
+3. Render: **New > Web Service** from your repo. Runtime **Docker** (uses the included Dockerfile; it runs migrations on start).
+4. Environment variables: set everything from section 3 (`NODE_ENV=production`, `DATABASE_SSL=true` if required, `APP_URL=https://your-service.onrender.com`).
+5. Deploy, then open `https://your-service.onrender.com/healthz` (should return `{"ok":true}`).
+6. Run once (Render shell or locally with the production `DATABASE_URL`): `npm run stripe:setup` (uses whatever key is in the environment).
+7. Stripe Dashboard > Developers > **Webhooks** > Add endpoint: URL `https://your-service.onrender.com/api/stripe/webhook`.
+   Events to send: `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
+   `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed`, `invoice.paid`,
+   `invoice.payment_failed`, `charge.refunded`, `charge.dispute.created`, `charge.dispute.updated`, `charge.dispute.closed`. Copy its **Signing secret** into `STRIPE_WEBHOOK_SECRET` and redeploy.
+8. Register your owner account, then run `npm run make-admin -- you@example.com` against the production database.
+
+Any other host works the same way: Node 20+, Postgres, https, the env vars, `npm run migrate` before `npm start`.
+
+---
+
+## 6. Activate LIVE payments (only after the test flow works end to end)
+
+1. Complete Stripe account activation (business details, bank account, identity).
+2. Switch the Stripe dashboard to **Live mode**. Create the live customer-portal settings (Settings > Billing > Customer portal).
+3. Create a **live** webhook endpoint (step 7 above, in live mode) and copy its live `whsec_`.
+4. In your host's environment settings replace `STRIPE_SECRET_KEY` with the live `sk_live_...` and `STRIPE_WEBHOOK_SECRET` with the live secret.
+5. Run `npm run stripe:setup -- --live` once to create live prices (the script refuses live keys without `--live`).
+6. Make one real payment with your own card for the cheapest plan, confirm it appears in `/admin.html` and in Stripe, then refund it.
+7. Only then tell customers payments are live.
+
+Also publish: a privacy policy, terms of service, and a refund policy; check local tax obligations (Stripe Tax can help);
+and confirm Stripe supports your business location.
+
+---
+
+## 7. How to see customers and payments
+
+`https://YOUR-DOMAIN/admin.html` after signing in with the admin account: revenue today / this month / gross, refunds,
+Stripe fees (when Stripe reports them), estimated net, active subscriptions, MRR, failed payments, cancellations,
+a 30-day revenue chart, searchable and filterable payment history (name, email, plan, amount, status, transaction ID),
+subscriptions with renewal dates, and **Export CSV**. Every figure comes from Stripe webhook data in your database; nothing is generated.
+Stripe's own dashboard remains the source of truth for accounting.
+
+---
+
+## 8. Security design
+
+- Card data is entered only on Stripe-hosted Checkout. The server never sees or stores card numbers or CVC.
+- Premium access = a subscription row written by a **signature-verified** webhook, status `active`/`trialing`. Frontend state is never trusted.
+- Webhook handler: raw-body signature check; events recorded in `stripe_events` (duplicate deliveries ignored); processing errors return 500 so Stripe retries; objects are re-fetched from Stripe with a pinned API version.
+- Passwords: bcrypt (cost 12). Sessions: random 256-bit token, only its SHA-256 stored, `httpOnly` + `secure` + `sameSite=lax` cookie.
+- CSRF: all state-changing API calls need JSON plus a custom header; no CORS is enabled.
+- Admin routes check the database admin flag **and** a TOTP two-factor code (RFC 6238, verified against the RFC test vectors; a code works once; secrets are AES-256-GCM encrypted at rest). Admin actions, 2FA attempts and exports are written to `audit_log`.
+- Accounts lock for 15 minutes after 5 consecutive wrong passwords, on top of IP rate limits.
+- Disputes/chargebacks are tracked from Stripe events and shown on the dashboard.
+- Parameterised SQL everywhere; dashboard renders data with `textContent` (no HTML injection); CSV export neutralises spreadsheet formulas.
+- Rate limits on all routes, stricter on login and AI. Helmet security headers and a CSP.
+- Data export (`GET /api/me/export`) and account deletion (`DELETE /api/me`, cancels subscriptions; payment records are kept for accounting, detached from the account).
+
+Known limits: no email verification, no password-reset email, the CSP allows inline scripts
+(needed by the single-file app), evidence submission for disputes is done in the Stripe dashboard, only USD is supported, `past_due` subscriptions do not get premium access.
+
+---
+
+## 9. What is tested and what is not
+
+**Verified (32 automated tests, `npm test`, all passing in the build environment; includes the RFC 6238 two-factor test vectors, 2FA secret encryption and tamper detection, login lockout, and dispute handling):** price list and lookup keys; premium
+only for `active`/`trialing` and never for canceled/past_due/unknown plans; renewal grace period; quiz-size limits per plan;
+webhook signature rejection, subscription activation, duplicate-delivery idempotency, unknown-price rejection, retry-on-failure
+behaviour, refund updates (against stubbed Stripe and database); admin SQL filters are parameterised; CSV escaping; AI quiz validation.
+All source files pass `node --check`.
+
+**NOT verified (could not be run here: no network, no Postgres, no Stripe account):**
+real Stripe Checkout, real webhooks and fee/receipt fields; the SQL against a real PostgreSQL (migrations and dashboard queries have never executed);
+installing dependencies (`npm install`); the Express server starting; the browser pages and the Claude/Anthropic call; the Stripe portal;
+live payments. Expect to fix small issues during first test-mode run. Run the test-mode checklist in section 4 completely before going live.
+
+---
+
+## 10. Files
+
+```
+src/plans.js         prices + limits (single source of truth)
+src/server.js        Express app, security middleware, routes
+src/auth.js          register / login / logout / sessions
+src/billing.js       Stripe Checkout, portal, webhook handler
+src/ai.js            server-side AI proxy with plan quotas
+src/account.js       /api/me, plans, progress sync, export, delete
+src/admin.js         owner dashboard API + CSV export (requires admin flag + 2FA)
+src/mfa.js           admin two-factor enrolment and verification
+src/totp.js          RFC 6238 TOTP + secret encryption
+src/lockout.js       login lockout rules
+src/entitlements.js  who has premium
+migrations/          database schema
+scripts/             stripe-setup.js, make-admin.js, reset-2fa.js
+render.yaml          optional, unverified Render blueprint
+public/              index, pricing, admin, app (study app)
+test/                unit tests (node --test)
+```
+
+===== FILE: migrations/001_init.sql =====
+create table users (
+  id bigserial primary key,
+  email text unique not null,
+  name text,
+  password_hash text not null,
+  is_admin boolean not null default false,
+  stripe_customer_id text unique,
+  created_at timestamptz not null default now()
+);
+create table sessions (
+  token_hash text primary key,
+  user_id bigint not null references users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+create index sessions_user_idx on sessions(user_id);
+create table subscriptions (
+  stripe_subscription_id text primary key,
+  user_id bigint references users(id) on delete set null,
+  stripe_customer_id text not null,
+  plan text not null,
+  billing_interval text not null,
+  status text not null,
+  amount_cents int,
+  currency text,
+  current_period_end timestamptz,
+  cancel_at_period_end boolean not null default false,
+  canceled_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index subscriptions_user_idx on subscriptions(user_id);
+create table payments (
+  id bigserial primary key,
+  stripe_event_id text unique not null,
+  stripe_invoice_id text not null,
+  stripe_charge_id text,
+  stripe_payment_intent_id text,
+  stripe_subscription_id text,
+  user_id bigint references users(id) on delete set null,
+  customer_email text,
+  customer_name text,
+  plan text,
+  billing_interval text,
+  status text not null check (status in ('succeeded','failed')),
+  amount_cents int not null,
+  currency text not null,
+  fee_cents int,
+  refunded_cents int not null default 0,
+  hosted_invoice_url text,
+  receipt_url text,
+  billing_reason text,
+  paid_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index payments_paid_idx on payments(paid_at);
+create index payments_user_idx on payments(user_id);
+create index payments_charge_idx on payments(stripe_charge_id);
+create table stripe_events (
+  id text primary key,
+  type text not null,
+  received_at timestamptz not null default now(),
+  processed_at timestamptz
+);
+create table ai_usage (
+  user_id bigint not null references users(id) on delete cascade,
+  day date not null,
+  count int not null default 0,
+  primary key (user_id, day)
+);
+create table progress (
+  user_id bigint primary key references users(id) on delete cascade,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+create table audit_log (
+  id bigserial primary key,
+  user_id bigint,
+  action text not null,
+  detail jsonb,
+  ip text,
+  created_at timestamptz not null default now()
+);
+
+===== FILE: migrations/002_security.sql =====
+alter table users add column totp_secret_enc text;
+alter table users add column totp_enabled boolean not null default false;
+alter table users add column totp_last_step bigint;
+alter table users add column failed_logins int not null default 0;
+alter table users add column locked_until timestamptz;
+alter table sessions add column mfa_at timestamptz;
+
+create table disputes (
+  stripe_dispute_id text primary key,
+  stripe_charge_id text,
+  stripe_payment_intent_id text,
+  amount_cents int not null,
+  currency text not null,
+  status text not null,
+  reason text,
+  evidence_due_by timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index disputes_charge_idx on disputes(stripe_charge_id);
+
+===== FILE: src/account.js =====
+'use strict';
+const express = require('express');
+const db = require('./db');
+const { requireAuth, bcrypt } = require('./auth');
+const { wrap, httpErr, audit } = require('./util');
+const { getEntitlement } = require('./entitlements');
+const { PLANS, paidPlanKeys } = require('./plans');
+const { cancelAllForUser } = require('./billing');
+
+const router = express.Router();
+router.get('/plans', (req, res) => {
+  const plans = Object.entries(PLANS).map(([key, p]) => ({ key, name: p.name, index: p.index, monthly: p.monthly, yearly: p.yearly, aiPerDay: p.aiPerDay, maxQuiz: p.maxQuiz, customCards: p.customCards }));
+  res.json({ plans, paid: paidPlanKeys() });
+});
+router.get('/me', requireAuth, wrap(async (req, res) => {
+  const ent = await getEntitlement(db, req.user.id);
+  const u = await db.query('select coalesce(sum(count),0)::int as n from ai_usage where user_id = $1 and day = current_date', [req.user.id]);
+  res.json({ user: { id: req.user.id, email: req.user.email, name: req.user.name, isAdmin: !!req.user.is_admin }, entitlement: ent, usage: { aiToday: u.rows[0].n } });
+}));
+router.get('/progress', requireAuth, wrap(async (req, res) => {
+  const r = await db.query('select data, updated_at from progress where user_id = $1', [req.user.id]);
+  res.json(r.rows[0] ? { data: r.rows[0].data, updatedAt: r.rows[0].updated_at } : { data: null });
+}));
+router.put('/progress', requireAuth, wrap(async (req, res) => {
+  const d = req.body && req.body.data;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) throw httpErr(400, 'Invalid data');
+  if (JSON.stringify(d).length > 200000) throw httpErr(413, 'Progress is too large');
+  await db.query('insert into progress(user_id, data) values($1,$2) on conflict (user_id) do update set data = excluded.data, updated_at = now()', [req.user.id, JSON.stringify(d)]);
+  res.json({ ok: true });
+}));
+router.get('/me/export', requireAuth, wrap(async (req, res) => {
+  const [subs, pays, prog] = await Promise.all([
+    db.query('select plan, billing_interval, status, amount_cents, currency, current_period_end, cancel_at_period_end, created_at from subscriptions where user_id = $1', [req.user.id]),
+    db.query('select paid_at, status, amount_cents, currency, refunded_cents, plan, billing_interval, stripe_invoice_id from payments where user_id = $1 order by id', [req.user.id]),
+    db.query('select data from progress where user_id = $1', [req.user.id]),
+  ]);
+  await audit(req, 'data_export');
+  res.set('Content-Disposition', 'attachment; filename="my-data.json"').json({
+    profile: { email: req.user.email, name: req.user.name }, subscriptions: subs.rows, payments: pays.rows, progress: prog.rows[0] ? prog.rows[0].data : null });
+}));
+// Account deletion cancels any subscription first. Payment records are kept (financial record-keeping), detached from the account.
+router.delete('/me', requireAuth, wrap(async (req, res) => {
+  const pw = String((req.body && req.body.password) || '').slice(0, 200);
+  const u = (await db.query('select password_hash from users where id = $1', [req.user.id])).rows[0];
+  if (!(await bcrypt.compare(pw, u.password_hash))) throw httpErr(403, 'Password is incorrect');
+  await cancelAllForUser(req.user.id);
+  await audit(req, 'account_deleted');
+  await db.query('delete from users where id = $1', [req.user.id]);
+  res.clearCookie('ev_session', { path: '/' });
+  res.json({ ok: true });
+}));
+module.exports = { router };
+
+===== FILE: src/admin.js =====
+'use strict';
+const express = require('express');
+const db = require('./db');
+const { wrap, audit } = require('./util');
+const { toCsv } = require('./csv');
+const { mfaFresh } = require('./totp');
+
+function requireAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Sign in required' });
+  if (!req.user.is_admin) return res.status(403).json({ error: 'Not authorized' });
+  // Administrators must use two-factor authentication: enrol first, then re-verify every 12 hours.
+  if (!req.user.totp_enabled) return res.status(403).json({ error: 'Set up two-factor authentication to open the dashboard', code: 'mfa_setup' });
+  if (!mfaFresh(req.user.mfa_at)) return res.status(403).json({ error: 'Enter your two-factor code', code: 'mfa_required' });
+  next();
+}
+const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+function filter(q) {
+  const w = ['1=1'], p = [];
+  if (q.status === 'succeeded' || q.status === 'failed') { p.push(q.status); w.push(`p.status = $${p.length}`); }
+  if (q.q) {
+    p.push('%' + String(q.q).slice(0, 100).replace(/[\\%_]/g, '\\$&') + '%');
+    const n = p.length;
+    w.push(`(p.customer_email ilike $${n} or p.customer_name ilike $${n} or p.stripe_invoice_id ilike $${n} or p.stripe_charge_id ilike $${n} or p.stripe_payment_intent_id ilike $${n})`);
+  }
+  if (isDate(q.from)) { p.push(q.from); w.push(`coalesce(p.paid_at, p.created_at) >= $${p.length}::date`); }
+  if (isDate(q.to)) { p.push(q.to); w.push(`coalesce(p.paid_at, p.created_at) < $${p.length}::date + 1`); }
+  return { where: w.join(' and '), params: p };
+}
+const COLS = `p.id, p.paid_at, p.created_at, p.customer_name, p.customer_email, p.plan, p.billing_interval, p.status, p.amount_cents, p.currency,
+  p.refunded_cents, p.fee_cents, p.stripe_invoice_id, p.stripe_charge_id, p.stripe_payment_intent_id, p.hosted_invoice_url, p.billing_reason`;
+
+const router = express.Router();
+router.use(requireAdmin);
+
+router.get('/summary', wrap(async (req, res) => {
+  const pay = (await db.query(`
+    select count(*) filter (where status='succeeded')::int as ok_count,
+           count(*) filter (where status='failed')::int as failed_count,
+           coalesce(sum(amount_cents) filter (where status='succeeded'),0)::bigint as gross,
+           coalesce(sum(refunded_cents) filter (where status='succeeded'),0)::bigint as refunds,
+           coalesce(sum(fee_cents) filter (where status='succeeded'),0)::bigint as fees,
+           count(*) filter (where status='succeeded' and fee_cents is null)::int as missing_fee_count,
+           coalesce(sum(amount_cents) filter (where status='succeeded' and paid_at >= date_trunc('day', now())),0)::bigint as today,
+           coalesce(sum(amount_cents) filter (where status='succeeded' and paid_at >= date_trunc('month', now())),0)::bigint as month,
+           coalesce(sum(amount_cents) filter (where status='succeeded' and billing_interval='monthly'),0)::bigint as monthly_plan_gross,
+           coalesce(sum(amount_cents) filter (where status='succeeded' and billing_interval='yearly'),0)::bigint as yearly_plan_gross
+      from payments`)).rows[0];
+  const sub = (await db.query(`
+    select count(*) filter (where status in ('active','trialing'))::int as active,
+           coalesce(sum(case when billing_interval='monthly' then amount_cents else amount_cents/12.0 end) filter (where status in ('active','trialing')),0)::float as mrr_cents,
+           count(*) filter (where status='canceled')::int as canceled,
+           count(*) filter (where cancel_at_period_end and status in ('active','trialing'))::int as cancelling,
+           count(*) filter (where status='past_due')::int as past_due
+      from subscriptions`)).rows[0];
+  const byPlan = (await db.query(`select plan, billing_interval, count(*)::int as n,
+      coalesce(sum(case when billing_interval='monthly' then amount_cents else amount_cents/12.0 end),0)::float as mrr_cents
+      from subscriptions where status in ('active','trialing') group by plan, billing_interval order by plan, billing_interval`)).rows;
+  const trend = (await db.query(`select count(*) filter (where created_at >= now() - interval '30 days')::int as new30,
+      count(*) filter (where canceled_at >= now() - interval '30 days')::int as canceled30 from subscriptions`)).rows[0];
+  const dis = (await db.query(`select count(*) filter (where status not in ('won','lost','warning_closed'))::int as open_count,
+      coalesce(sum(amount_cents) filter (where status not in ('won','lost','warning_closed')),0)::bigint as open_cents,
+      count(*) filter (where status = 'lost')::int as lost from disputes`)).rows[0];
+  await audit(req, 'admin_summary');
+  const gross = Number(pay.gross), refunds = Number(pay.refunds), fees = Number(pay.fees);
+  res.json({ timezone: 'UTC', payments: { successful: pay.ok_count, failed: pay.failed_count, grossCents: gross, refundsCents: refunds, feesCents: fees,
+    estimatedNetCents: gross - refunds - fees, feeDataMissingFor: pay.missing_fee_count, todayCents: Number(pay.today), monthCents: Number(pay.month),
+    monthlyPlanGrossCents: Number(pay.monthly_plan_gross), yearlyPlanGrossCents: Number(pay.yearly_plan_gross) },
+    subscriptions: { active: sub.active, mrrCents: Math.round(sub.mrr_cents), canceled: sub.canceled, cancelling: sub.cancelling, pastDue: sub.past_due,
+      new30: trend.new30, canceled30: trend.canceled30, byPlan: byPlan.map((r) => ({ plan: r.plan, interval: r.billing_interval, count: r.n, mrrCents: Math.round(r.mrr_cents) })) },
+    disputes: { open: dis.open_count, openCents: Number(dis.open_cents), lost: dis.lost } });
+}));
+router.get('/revenue-by-day', wrap(async (req, res) => {
+  const r = await db.query(`select to_char(d, 'YYYY-MM-DD') as day, coalesce(sum(p.amount_cents),0)::bigint as cents
+      from generate_series(current_date - 29, current_date, '1 day') d
+      left join payments p on p.status='succeeded' and p.paid_at >= d and p.paid_at < d + interval '1 day'
+     group by d order by d`);
+  res.json({ days: r.rows.map((x) => ({ day: x.day, cents: Number(x.cents) })) });
+}));
+router.get('/payments', wrap(async (req, res) => {
+  const f = filter(req.query);
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1), size = 25;
+  const total = (await db.query(`select count(*)::int as n from payments p where ${f.where}`, f.params)).rows[0].n;
+  const rows = (await db.query(`select ${COLS} from payments p where ${f.where} order by coalesce(p.paid_at, p.created_at) desc, p.id desc limit ${size} offset ${(page - 1) * size}`, f.params)).rows;
+  await audit(req, 'admin_payments', { page });
+  res.json({ page, pageSize: size, total, rows });
+}));
+router.get('/subscriptions', wrap(async (req, res) => {
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1), size = 25;
+  const total = (await db.query('select count(*)::int as n from subscriptions')).rows[0].n;
+  const rows = (await db.query(`select s.stripe_subscription_id, s.plan, s.billing_interval, s.status, s.amount_cents, s.currency, s.current_period_end,
+      s.cancel_at_period_end, s.canceled_at, s.created_at, u.email, u.name from subscriptions s left join users u on u.id = s.user_id
+      order by s.created_at desc limit ${size} offset ${(page - 1) * size}`)).rows;
+  res.json({ page, pageSize: size, total, rows });
+}));
+router.get('/export.csv', wrap(async (req, res) => {
+  const f = filter(req.query);
+  const rows = (await db.query(`select ${COLS} from payments p where ${f.where} order by coalesce(p.paid_at, p.created_at) desc limit 50000`, f.params)).rows;
+  await audit(req, 'admin_export_csv', { rows: rows.length });
+  const usd = (c) => (c === null || c === undefined ? '' : (c / 100).toFixed(2));
+  const csv = toCsv(rows, [
+    { label: 'Date (UTC)', get: (r) => r.paid_at || r.created_at }, { label: 'Customer name', key: 'customer_name' }, { label: 'Email', key: 'customer_email' },
+    { label: 'Plan', key: 'plan' }, { label: 'Billing', key: 'billing_interval' }, { label: 'Status', key: 'status' },
+    { label: 'Amount', get: (r) => usd(r.amount_cents) }, { label: 'Currency', key: 'currency' }, { label: 'Refunded', get: (r) => usd(r.refunded_cents) },
+    { label: 'Stripe fee', get: (r) => usd(r.fee_cents) }, { label: 'Transaction ID', get: (r) => r.stripe_payment_intent_id || r.stripe_charge_id },
+    { label: 'Invoice ID', key: 'stripe_invoice_id' }, { label: 'Reason', key: 'billing_reason' },
+  ]);
+  res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="payments.csv"', 'Cache-Control': 'no-store' }).send(csv);
+}));
+module.exports = { router, filter };
+
+===== FILE: src/ai.js =====
+'use strict';
+const express = require('express');
+const db = require('./db');
+const { cfg } = require('./config');
+const { requireAuth } = require('./auth');
+const { wrap, httpErr, audit } = require('./util');
+const { getEntitlement, checkQuizCount } = require('./entitlements');
+const { limitsFor } = require('./plans');
+
+async function callClaude(system, messages, maxTokens) {
+  if (!cfg.anthropicKey || !cfg.anthropicModel) throw httpErr(503, 'AI is not configured on this server');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 45000);
+  try {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'content-type': 'application/json', 'x-api-key': cfg.anthropicKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: cfg.anthropicModel, max_tokens: maxTokens, system, messages }),
+    });
+    if (!r.ok) { console.error('AI provider status', r.status); throw httpErr(502, 'The AI service returned an error'); }
+    const j = await r.json();
+    return (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  } catch (e) {
+    if (e.name === 'AbortError') throw httpErr(504, 'The AI service timed out');
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+function validateQuiz(text, count) {
+  const a = text.indexOf('['), b = text.lastIndexOf(']');
+  if (a < 0 || b < a) return null;
+  let arr; try { arr = JSON.parse(text.slice(a, b + 1)); } catch { return null; }
+  if (!Array.isArray(arr) || arr.length < count) return null;
+  const out = arr.slice(0, count).map((x) => ({ q: x && x.q, o: x && x.o, a: x && x.a }));
+  const ok = out.every((x) => typeof x.q === 'string' && x.q.length < 500 && Array.isArray(x.o) && x.o.length === 4 &&
+    x.o.every((s) => typeof s === 'string' && s.length < 300) && Number.isInteger(x.a) && x.a >= 0 && x.a < 4);
+  return ok ? out : null;
+}
+const router = express.Router();
+router.post('/', requireAuth, wrap(async (req, res) => {
+  const b = req.body || {};
+  const ent = await getEntitlement(db, req.user.id);
+  const kind = b.kind;
+  let system, messages, maxTokens, count;
+  if (kind === 'chat') {
+    const raw = Array.isArray(b.messages) ? b.messages.slice(-8) : [];
+    messages = raw.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 2500) }));
+    while (messages.length && messages[0].role !== 'user') messages.shift();
+    if (!messages.length || messages[messages.length - 1].role !== 'user') throw httpErr(400, 'Ask a question first');
+    const ctx = typeof b.ctx === 'string' ? b.ctx.slice(0, 300).replace(/[\r\n]/g, ' ') : '';
+    system = 'You are a friendly, concise tutor for university students studying AI and machine learning. Explain clearly with a short example, plain text, under 150 words unless asked. Student context: ' + ctx;
+    maxTokens = 700;
+  } else if (kind === 'quiz') {
+    count = Number(b.count);
+    const chk = checkQuizCount(ent.plan, count);
+    if (!chk.ok) throw httpErr(chk.status, chk.error);
+    const diff = ['Beginner', 'Intermediate', 'Expert'].includes(b.difficulty) ? b.difficulty : 'Intermediate';
+    const topic = String(b.topic || '').replace(/[\r\n"]/g, ' ').trim().slice(0, 80);
+    if (!topic) throw httpErr(400, 'Enter a topic');
+    system = 'You write accurate multiple-choice quizzes for university AI students. Return ONLY a JSON array, no prose.';
+    messages = [{ role: 'user', content: `Write exactly ${count} multiple-choice questions at ${diff} difficulty on the topic "${topic}". Each item: {"q": string, "o": [exactly 4 strings], "a": index 0-3 of the correct option}. Vary the correct index. Questions must be factual and unambiguous.` }];
+    maxTokens = Math.min(8000, 250 * count + 500);
+  } else throw httpErr(400, 'Unknown request');
+
+  // Atomic daily quota: the increment only happens while the count is below the plan limit.
+  const q = await db.query(
+    `insert into ai_usage(user_id, day, count) values($1, current_date, 1)
+     on conflict (user_id, day) do update set count = ai_usage.count + 1 where ai_usage.count < $2 returning count`,
+    [req.user.id, limitsFor(ent.plan).aiPerDay]);
+  if (!q.rowCount) throw httpErr(429, 'You reached your daily AI limit. Upgrade your plan for more.');
+  try {
+    const text = await callClaude(system, messages, maxTokens);
+    if (kind === 'chat') return res.json({ text });
+    const questions = validateQuiz(text, count);
+    if (!questions) throw httpErr(502, 'The AI returned an invalid quiz. Please try again.');
+    res.json({ questions });
+  } catch (e) {
+    await db.query('update ai_usage set count = greatest(count - 1, 0) where user_id = $1 and day = current_date', [req.user.id]).catch(() => {});
+    throw e;
+  }
+}));
+module.exports = { router, validateQuiz };
+
+===== FILE: src/auth.js =====
+'use strict';
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+const express = require('express');
+const db = require('./db');
+const { isLocked, nextFailState } = require('./lockout');
+const { cfg } = require('./config');
+const { wrap, httpErr, audit } = require('./util');
+
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 12);
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]+$/;
+
+async function loadUser(req, res, next) {
+  const t = req.cookies && req.cookies.ev_session;
+  req.user = null;
+  if (!t || typeof t !== 'string' || t.length !== 64) return next();
+  try {
+    const r = await db.query(
+      `select u.id, u.email, u.name, u.is_admin, u.stripe_customer_id, u.totp_enabled, s.mfa_at, s.token_hash as sid
+         from sessions s join users u on u.id = s.user_id
+        where s.token_hash = $1 and s.expires_at > now()`, [sha(t)]);
+    req.user = r.rows[0] || null;
+    next();
+  } catch (e) { next(e); }
+}
+const requireAuth = (req, res, next) => (req.user ? next() : res.status(401).json({ error: 'Sign in required' }));
+
+async function startSession(res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await db.query("insert into sessions(token_hash, user_id, expires_at) values($1,$2, now() + ($3 || ' days')::interval)",
+    [sha(token), userId, String(cfg.sessionDays)]);
+  res.cookie('ev_session', token, { httpOnly: true, secure: cfg.prod, sameSite: 'lax', maxAge: cfg.sessionDays * 864e5, path: '/' });
+}
+
+const router = express.Router();
+router.post('/register', wrap(async (req, res) => {
+  const b = req.body || {};
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const name = String(b.name || '').trim().slice(0, 100) || null;
+  if (!EMAIL_RE.test(email) || email.length > 254) throw httpErr(400, 'Enter a valid email address');
+  if (password.length < 10 || password.length > 200) throw httpErr(400, 'Password must be 10 to 200 characters');
+  const hash = await bcrypt.hash(password, 12);
+  let row;
+  try {
+    row = (await db.query('insert into users(email, name, password_hash) values($1,$2,$3) returning id', [email, name, hash])).rows[0];
+  } catch (e) {
+    if (e.code === '23505') throw httpErr(409, 'That email is already registered');
+    throw e;
+  }
+  await startSession(res, row.id);
+  req.user = { id: row.id };
+  await audit(req, 'register');
+  res.json({ ok: true });
+}));
+router.post('/login', wrap(async (req, res) => {
+  const b = req.body || {};
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '').slice(0, 200);
+  const u = (await db.query('select id, password_hash, failed_logins, locked_until from users where email = $1', [email])).rows[0];
+  if (u && isLocked(u.locked_until)) throw httpErr(429, 'Too many failed attempts. Try again in 15 minutes.');
+  const ok = await bcrypt.compare(password, u ? u.password_hash : DUMMY_HASH);
+  if (!u || !ok) {
+    if (u) { const s = nextFailState(u.failed_logins); await db.query('update users set failed_logins = $1, locked_until = coalesce($2, locked_until) where id = $3', [s.failed, s.lockedUntil, u.id]); }
+    throw httpErr(401, 'Incorrect email or password');
+  }
+  await db.query('update users set failed_logins = 0, locked_until = null where id = $1', [u.id]);
+  await startSession(res, u.id);
+  req.user = { id: u.id };
+  await audit(req, 'login');
+  res.json({ ok: true });
+}));
+router.post('/logout', wrap(async (req, res) => {
+  const t = req.cookies && req.cookies.ev_session;
+  if (t) await db.query('delete from sessions where token_hash = $1', [sha(t)]);
+  res.clearCookie('ev_session', { path: '/' });
+  res.json({ ok: true });
+}));
+module.exports = { router, loadUser, requireAuth, bcrypt };
+
+===== FILE: src/billing.js =====
+'use strict';
+const express = require('express');
+const Stripe = require('stripe');
+const db = require('./db');
+const { cfg } = require('./config');
+const { requireAuth } = require('./auth');
+const { wrap, httpErr, audit } = require('./util');
+const { PLANS, INTERVALS, lookupKey, parseLookupKey, priceCents, isActiveStatus } = require('./plans');
+
+// Pinned API version: every object we read from Stripe has a predictable shape regardless of the
+// webhook endpoint's own version. Webhook payloads are only used for the event type and object id.
+const stripe = new Stripe(cfg.stripeSecret || 'sk_test_missing', { apiVersion: '2024-06-20' });
+const toDate = (s) => (s ? new Date(s * 1000) : null);
+
+// ---------- Checkout & portal ----------
+const priceCache = new Map();
+async function priceIdFor(plan, interval) {
+  const key = lookupKey(plan, interval);
+  if (priceCache.has(key)) return priceCache.get(key);
+  const r = await stripe.prices.list({ lookup_keys: [key], active: true, limit: 1 });
+  const p = r.data[0];
+  if (!p) throw httpErr(503, 'Prices are not set up in Stripe yet (run: npm run stripe:setup)');
+  const wantInterval = interval === 'yearly' ? 'year' : 'month';
+  if (p.unit_amount !== priceCents(plan, interval) || p.currency !== 'usd' || !p.recurring || p.recurring.interval !== wantInterval) {
+    throw httpErr(503, 'Stripe price does not match src/plans.js. Re-run: npm run stripe:setup');
+  }
+  priceCache.set(key, p.id);
+  return p.id;
+}
+
+async function ensureCustomer(user) {
+  if (user.stripe_customer_id) return user.stripe_customer_id;
+  const c = await stripe.customers.create(
+    { email: user.email, name: user.name || undefined, metadata: { user_id: String(user.id) } },
+    { idempotencyKey: `customer-user-${user.id}` });
+  await db.query('update users set stripe_customer_id = $1 where id = $2 and stripe_customer_id is null', [c.id, user.id]);
+  const r = await db.query('select stripe_customer_id from users where id = $1', [user.id]);
+  return r.rows[0].stripe_customer_id;
+}
+
+const router = express.Router();
+router.post('/checkout', requireAuth, wrap(async (req, res) => {
+  const plan = String((req.body && req.body.plan) || '');
+  const interval = String((req.body && req.body.interval) || '');
+  if (!['pro', 'ultra', 'max'].includes(plan) || !INTERVALS.includes(interval)) throw httpErr(400, 'Choose a valid plan and billing interval');
+  const active = await db.query("select 1 from subscriptions where user_id = $1 and status in ('active','trialing','past_due') limit 1", [req.user.id]);
+  if (active.rowCount) throw httpErr(409, 'You already have a subscription. Use "Manage billing" to change or cancel it.');
+  const customer = await ensureCustomer(req.user);
+  const price = await priceIdFor(plan, interval);
+  const meta = { user_id: String(req.user.id), plan, interval };
+  const session = await stripe.checkout.sessions.create({
+    mode: 'subscription',
+    customer,
+    client_reference_id: String(req.user.id),
+    line_items: [{ price, quantity: 1 }],
+    payment_method_types: ['card'], // credit and debit cards. Card details are entered on Stripe's page only.
+    success_url: `${cfg.appUrl}/pricing.html?status=success`,
+    cancel_url: `${cfg.appUrl}/pricing.html?status=cancelled`,
+    metadata: meta,
+    subscription_data: { metadata: meta },
+  });
+  await audit(req, 'checkout_started', { plan, interval });
+  res.json({ url: session.url });
+}));
+router.post('/portal', requireAuth, wrap(async (req, res) => {
+  if (!req.user.stripe_customer_id) throw httpErr(400, 'No billing account yet');
+  const s = await stripe.billingPortal.sessions.create({ customer: req.user.stripe_customer_id, return_url: `${cfg.appUrl}/pricing.html` });
+  res.json({ url: s.url });
+}));
+
+// ---------- Webhook ----------
+async function userIdForCustomer(customerId, hint) {
+  if (hint && /^\d+$/.test(String(hint))) {
+    const r = await db.query('select id from users where id = $1', [hint]);
+    if (r.rowCount) return r.rows[0].id;
+  }
+  const r = await db.query('select id from users where stripe_customer_id = $1', [customerId]);
+  return r.rowCount ? r.rows[0].id : null;
+}
+async function syncSubscription(subId, hintUserId) {
+  const sub = await stripe.subscriptions.retrieve(subId);
+  const price = sub.items.data[0] && sub.items.data[0].price;
+  const parsed = price && parseLookupKey(price.lookup_key);
+  if (!parsed) { console.warn('Ignoring subscription with unknown price', subId); return; }
+  const uid = await userIdForCustomer(sub.customer, (sub.metadata && sub.metadata.user_id) || hintUserId);
+  await db.query(
+    `insert into subscriptions(stripe_subscription_id,user_id,stripe_customer_id,plan,billing_interval,status,amount_cents,currency,current_period_end,cancel_at_period_end,canceled_at,updated_at)
+     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
+     on conflict (stripe_subscription_id) do update set user_id=coalesce(excluded.user_id,subscriptions.user_id), plan=excluded.plan,
+       billing_interval=excluded.billing_interval, status=excluded.status, amount_cents=excluded.amount_cents, currency=excluded.currency,
+       current_period_end=excluded.current_period_end, cancel_at_period_end=excluded.cancel_at_period_end, canceled_at=excluded.canceled_at, updated_at=now()`,
+    [sub.id, uid, sub.customer, parsed.plan, parsed.interval, sub.status, price.unit_amount, price.currency,
+      toDate(sub.current_period_end), !!sub.cancel_at_period_end, toDate(sub.canceled_at)]);
+}
+async function recordInvoice(ev, status) {
+  const inv = await stripe.invoices.retrieve(ev.data.object.id, { expand: ['charge.balance_transaction'] });
+  if (!inv.subscription) return; // only subscription invoices are relevant
+  const line = inv.lines && inv.lines.data[0];
+  const parsed = line && line.price && parseLookupKey(line.price.lookup_key);
+  const uid = await userIdForCustomer(inv.customer, null);
+  const ch = inv.charge && typeof inv.charge === 'object' ? inv.charge : null;
+  const bt = ch && ch.balance_transaction && typeof ch.balance_transaction === 'object' ? ch.balance_transaction : null;
+  const amount = status === 'succeeded' ? inv.amount_paid : inv.amount_due;
+  await db.query(
+    `insert into payments(stripe_event_id,stripe_invoice_id,stripe_charge_id,stripe_payment_intent_id,stripe_subscription_id,user_id,customer_email,customer_name,
+       plan,billing_interval,status,amount_cents,currency,fee_cents,hosted_invoice_url,receipt_url,billing_reason,paid_at)
+     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+     on conflict (stripe_event_id) do nothing`,
+    [ev.id, inv.id, ch ? ch.id : null, typeof inv.payment_intent === 'string' ? inv.payment_intent : null, inv.subscription, uid,
+      inv.customer_email, inv.customer_name, parsed ? parsed.plan : null, parsed ? parsed.interval : null, status, amount || 0,
+      inv.currency, bt ? bt.fee : null, inv.hosted_invoice_url, ch ? ch.receipt_url : null, inv.billing_reason,
+      status === 'succeeded' ? toDate(inv.status_transitions && inv.status_transitions.paid_at) || new Date() : null]);
+}
+async function syncRefund(chargeId) {
+  const ch = await stripe.charges.retrieve(chargeId);
+  await db.query('update payments set refunded_cents = $1 where stripe_charge_id = $2', [ch.amount_refunded || 0, ch.id]);
+}
+async function syncDispute(id) {
+  const d = await stripe.disputes.retrieve(id);
+  await db.query(
+    `insert into disputes(stripe_dispute_id,stripe_charge_id,stripe_payment_intent_id,amount_cents,currency,status,reason,evidence_due_by)
+     values($1,$2,$3,$4,$5,$6,$7,$8)
+     on conflict (stripe_dispute_id) do update set status=excluded.status, reason=excluded.reason, evidence_due_by=excluded.evidence_due_by, updated_at=now()`,
+    [d.id, typeof d.charge === 'string' ? d.charge : (d.charge && d.charge.id) || null, typeof d.payment_intent === 'string' ? d.payment_intent : null,
+      d.amount, d.currency, d.status, d.reason, toDate(d.evidence_details && d.evidence_details.due_by)]);
+}
+async function handleEvent(ev) {
+  switch (ev.type) {
+    case 'checkout.session.completed': {
+      const s = ev.data.object;
+      if (s.mode === 'subscription' && s.subscription) await syncSubscription(s.subscription, s.client_reference_id);
+      break;
+    }
+    case 'customer.subscription.created':
+    case 'customer.subscription.updated':
+    case 'customer.subscription.deleted':
+    case 'customer.subscription.paused':
+    case 'customer.subscription.resumed':
+      await syncSubscription(ev.data.object.id);
+      break;
+    case 'invoice.paid': await recordInvoice(ev, 'succeeded'); break;
+    case 'invoice.payment_failed': await recordInvoice(ev, 'failed'); break;
+    case 'charge.refunded': await syncRefund(ev.data.object.id); break;
+    case 'charge.dispute.created':
+    case 'charge.dispute.updated':
+    case 'charge.dispute.closed': await syncDispute(ev.data.object.id); break;
+    default: break; // other events are ignored
+  }
+}
+// Must be mounted with express.raw({type:'application/json'}) so the signature can be verified.
+async function webhook(req, res) {
+  let ev;
+  try { ev = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], cfg.webhookSecret); }
+  catch (e) { return res.status(400).send('Invalid signature'); }
+  try {
+    const ins = await db.query('insert into stripe_events(id,type) values($1,$2) on conflict (id) do nothing returning id', [ev.id, ev.type]);
+    if (!ins.rowCount) {
+      const prev = await db.query('select processed_at from stripe_events where id = $1', [ev.id]);
+      if (prev.rows[0] && prev.rows[0].processed_at) return res.json({ duplicate: true });
+    }
+    await handleEvent(ev);
+    await db.query('update stripe_events set processed_at = now() where id = $1', [ev.id]);
+    res.json({ received: true });
+  } catch (e) {
+    console.error('webhook processing failed', ev.id, ev.type, e.message);
+    res.status(500).send('Processing failed, please retry'); // Stripe will retry
+  }
+}
+async function cancelAllForUser(userId) {
+  const r = await db.query("select stripe_subscription_id from subscriptions where user_id = $1 and status not in ('canceled','incomplete_expired')", [userId]);
+  for (const row of r.rows) await stripe.subscriptions.cancel(row.stripe_subscription_id);
+}
+module.exports = { router, webhook, cancelAllForUser, stripe };
+
+===== FILE: src/config.js =====
+'use strict';
+require('dotenv').config();
+const e = process.env;
+const cfg = {
+  port: Number(e.PORT) || 3000,
+  prod: e.NODE_ENV === 'production',
+  appUrl: (e.APP_URL || 'http://localhost:3000').replace(/\/$/, ''),
+  databaseUrl: e.DATABASE_URL,
+  dbSsl: e.DATABASE_SSL === 'true',
+  stripeSecret: e.STRIPE_SECRET_KEY,
+  webhookSecret: e.STRIPE_WEBHOOK_SECRET,
+  anthropicKey: e.ANTHROPIC_API_KEY,
+  anthropicModel: e.ANTHROPIC_MODEL,
+  sessionDays: Number(e.SESSION_DAYS) || 14,
+  totpKey: e.TOTP_ENC_KEY,
+};
+function assertConfig() {
+  const missing = ['DATABASE_URL', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'APP_URL', 'TOTP_ENC_KEY'].filter((k) => !e[k]);
+  if (missing.length) throw new Error('Missing environment variables: ' + missing.join(', '));
+  if (!/^[0-9a-fA-F]{64}$/.test(cfg.totpKey || '')) throw new Error('TOTP_ENC_KEY must be exactly 64 hexadecimal characters');
+  if (cfg.prod && !cfg.appUrl.startsWith('https://')) throw new Error('APP_URL must start with https:// in production');
+  if (cfg.prod && cfg.stripeSecret.startsWith('sk_test_')) console.warn('NOTE: production mode with a Stripe TEST key. No real money will move.');
+}
+module.exports = { cfg, assertConfig };
+
+===== FILE: src/csv.js =====
+'use strict';
+// CSV writer with protection against spreadsheet formula injection (cells starting with = + - @ tab CR).
+function csvCell(v) {
+  if (v === null || v === undefined) return '';
+  let s = v instanceof Date ? v.toISOString() : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  if (/[",\r\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+function toCsv(rows, columns) {
+  const head = columns.map((c) => csvCell(c.label)).join(',');
+  const body = rows.map((r) => columns.map((c) => csvCell(typeof c.get === 'function' ? c.get(r) : r[c.key])).join(','));
+  return [head, ...body].join('\r\n') + '\r\n';
+}
+module.exports = { csvCell, toCsv };
+
+===== FILE: src/db.js =====
+'use strict';
+const { Pool } = require('pg');
+const { cfg } = require('./config');
+const pool = new Pool({ connectionString: cfg.databaseUrl, ssl: cfg.dbSsl ? { rejectUnauthorized: false } : undefined, max: 10 });
+const query = (text, params) => pool.query(text, params);
+async function tx(fn) {
+  const c = await pool.connect();
+  try { await c.query('begin'); const r = await fn(c); await c.query('commit'); return r; }
+  catch (err) { await c.query('rollback'); throw err; }
+  finally { c.release(); }
+}
+module.exports = { pool, query, tx };
+
+===== FILE: src/entitlements.js =====
+'use strict';
+const { PLANS, isActiveStatus, limitsFor } = require('./plans');
+const GRACE_MS = 3 * 24 * 3600 * 1000; // tolerate delayed renewal webhooks for 3 days
+
+// Premium exists ONLY if a subscription row (written by verified Stripe webhooks) is active.
+function effectivePlan(row, now = new Date()) {
+  if (!row || !isActiveStatus(row.status)) return 'free';
+  if (row.current_period_end && new Date(row.current_period_end).getTime() + GRACE_MS < now.getTime()) return 'free';
+  return PLANS[row.plan] && row.plan !== 'free' ? row.plan : 'free';
+}
+async function getEntitlement(db, userId) {
+  const r = await db.query(
+    `select plan, billing_interval, status, current_period_end, cancel_at_period_end
+       from subscriptions where user_id = $1
+      order by (status in ('active','trialing')) desc, updated_at desc limit 1`, [userId]);
+  const row = r.rows[0] || null;
+  const plan = effectivePlan(row);
+  const l = limitsFor(plan);
+  return {
+    plan, planIndex: PLANS[plan].index, planName: PLANS[plan].name,
+    billingInterval: plan === 'free' ? null : row.billing_interval,
+    status: row ? row.status : 'none',
+    renewsAt: plan === 'free' ? null : row.current_period_end,
+    cancelAtPeriodEnd: !!(row && row.cancel_at_period_end && plan !== 'free'),
+    limits: { aiPerDay: l.aiPerDay, maxQuiz: l.maxQuiz, customCards: l.customCards },
+  };
+}
+function checkQuizCount(plan, count) {
+  if (![5, 10, 20, 50].includes(count)) return { ok: false, status: 400, error: 'Invalid question count' };
+  if (count > limitsFor(plan).maxQuiz) return { ok: false, status: 403, error: `Your plan allows up to ${limitsFor(plan).maxQuiz} questions` };
+  return { ok: true };
+}
+module.exports = { effectivePlan, getEntitlement, checkQuizCount };
+
+===== FILE: src/lockout.js =====
+'use strict';
+// Per-account login lockout: 5 consecutive failures lock the account for 15 minutes.
+const MAX_FAILS = 5, LOCK_MS = 15 * 60 * 1000;
+const isLocked = (lockedUntil, now = Date.now()) => !!lockedUntil && new Date(lockedUntil).getTime() > now;
+function nextFailState(failed, now = Date.now()) {
+  const f = (failed || 0) + 1;
+  return f >= MAX_FAILS ? { failed: 0, lockedUntil: new Date(now + LOCK_MS) } : { failed: f, lockedUntil: null };
+}
+module.exports = { MAX_FAILS, LOCK_MS, isLocked, nextFailState };
+
+===== FILE: src/mfa.js =====
+'use strict';
+const express = require('express');
+const db = require('./db');
+const { cfg } = require('./config');
+const { wrap, httpErr, audit } = require('./util');
+const totp = require('./totp');
+
+function needAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Sign in required' });
+  if (!req.user.is_admin) return res.status(403).json({ error: 'Not authorized' });
+  next();
+}
+const row = async (id) => (await db.query('select totp_secret_enc, totp_enabled, totp_last_step from users where id = $1', [id])).rows[0];
+const markSession = (req) => db.query('update sessions set mfa_at = now() where token_hash = $1', [req.user.sid]);
+const router = express.Router();
+router.use(needAdmin);
+router.get('/status', (req, res) => res.json({ enabled: !!req.user.totp_enabled, verified: totp.mfaFresh(req.user.mfa_at) }));
+router.post('/setup', wrap(async (req, res) => {
+  if ((await row(req.user.id)).totp_enabled) throw httpErr(409, 'Two-factor is already enabled');
+  const secret = totp.generateSecret();
+  await db.query('update users set totp_secret_enc = $1, totp_last_step = null where id = $2', [totp.encrypt(secret, cfg.totpKey), req.user.id]);
+  await audit(req, 'admin_2fa_setup');
+  res.json({ secret, uri: totp.otpauthUri(req.user.email, secret) });
+}));
+router.post('/enable', wrap(async (req, res) => {
+  const r = await row(req.user.id);
+  if (r.totp_enabled) throw httpErr(409, 'Two-factor is already enabled');
+  if (!r.totp_secret_enc) throw httpErr(400, 'Start setup first');
+  const step = totp.verify(totp.decrypt(r.totp_secret_enc, cfg.totpKey), req.body && req.body.code);
+  if (step === null) { await audit(req, 'admin_2fa_failed'); throw httpErr(401, 'Incorrect code'); }
+  await db.query('update users set totp_enabled = true, totp_last_step = $1 where id = $2', [step, req.user.id]);
+  await markSession(req);
+  await audit(req, 'admin_2fa_enabled');
+  res.json({ ok: true });
+}));
+router.post('/verify', wrap(async (req, res) => {
+  const r = await row(req.user.id);
+  if (!r.totp_enabled) throw httpErr(400, 'Two-factor is not set up');
+  const step = totp.verify(totp.decrypt(r.totp_secret_enc, cfg.totpKey), req.body && req.body.code);
+  // a code can be used only once: its time step must be newer than the last accepted one (replay protection)
+  if (step === null || (r.totp_last_step !== null && step <= Number(r.totp_last_step))) { await audit(req, 'admin_2fa_failed'); throw httpErr(401, 'Incorrect code'); }
+  await db.query('update users set totp_last_step = $1 where id = $2', [step, req.user.id]);
+  await markSession(req);
+  await audit(req, 'admin_2fa_verified');
+  res.json({ ok: true });
+}));
+module.exports = { router };
+
+===== FILE: src/migrate.js =====
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { pool } = require('./db');
+(async () => {
+  const dir = path.join(__dirname, '..', 'migrations');
+  await pool.query('create table if not exists schema_migrations(name text primary key, applied_at timestamptz not null default now())');
+  const done = new Set((await pool.query('select name from schema_migrations')).rows.map((r) => r.name));
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) {
+    if (done.has(f)) continue;
+    const c = await pool.connect();
+    try {
+      await c.query('begin');
+      await c.query(fs.readFileSync(path.join(dir, f), 'utf8'));
+      await c.query('insert into schema_migrations(name) values($1)', [f]);
+      await c.query('commit');
+      console.log('applied migration', f);
+    } catch (err) { await c.query('rollback'); throw err; }
+    finally { c.release(); }
+  }
+  await pool.end();
+})().catch((err) => { console.error(err); process.exit(1); });
+
+===== FILE: src/plans.js =====
+'use strict';
+// SINGLE SOURCE OF TRUTH for plans and prices (US cents). The Stripe setup script, checkout,
+// usage limits and the pricing page all read from here, so they cannot drift apart.
+const PLANS = {
+  free:  { name: 'Free Explorer', index: 0, monthly: 0,   yearly: 0,    aiPerDay: 10,   maxQuiz: 5,  customCards: false },
+  pro:   { name: 'Pro',           index: 1, monthly: 199, yearly: 1999, aiPerDay: 40,   maxQuiz: 10, customCards: true },
+  ultra: { name: 'Ultra',         index: 2, monthly: 299, yearly: 2999, aiPerDay: 120,  maxQuiz: 20, customCards: true },
+  max:   { name: 'MAX',           index: 3, monthly: 499, yearly: 4999, aiPerDay: 9999, maxQuiz: 50, customCards: true },
+};
+const INTERVALS = ['monthly', 'yearly'];
+const paidPlanKeys = () => Object.keys(PLANS).filter((k) => k !== 'free');
+const lookupKey = (plan, interval) => `everest_${plan}_${interval}`;
+function parseLookupKey(key) {
+  const m = /^everest_(pro|ultra|max)_(monthly|yearly)$/.exec(key || '');
+  return m ? { plan: m[1], interval: m[2] } : null;
+}
+function priceCents(plan, interval) {
+  if (!PLANS[plan] || plan === 'free' || !INTERVALS.includes(interval)) return null;
+  return PLANS[plan][interval];
+}
+const limitsFor = (plan) => PLANS[plan] || PLANS.free;
+const isActiveStatus = (s) => s === 'active' || s === 'trialing';
+module.exports = { PLANS, INTERVALS, paidPlanKeys, lookupKey, parseLookupKey, priceCents, limitsFor, isActiveStatus };
+
+===== FILE: src/server.js =====
+'use strict';
+const path = require('path');
+const express = require('express');
+const helmet = require('helmet');
+const cookieParser = require('cookie-parser');
+const rateLimit = require('express-rate-limit');
+const { cfg, assertConfig } = require('./config');
+assertConfig();
+const auth = require('./auth');
+const billing = require('./billing');
+
+const app = express();
+app.set('trust proxy', 1); // required behind Render/Railway/Fly/nginx so req.ip and secure cookies work
+app.disable('x-powered-by');
+app.use(helmet({
+  contentSecurityPolicy: { directives: {
+    defaultSrc: ["'self'"], scriptSrc: ["'self'", "'unsafe-inline'"], styleSrc: ["'self'", "'unsafe-inline'"],
+    imgSrc: ["'self'", 'data:'], connectSrc: ["'self'"], frameAncestors: ["'none'"], objectSrc: ["'none'"], baseUri: ["'self'"], formAction: ["'self'"],
+  } },
+}));
+// The Stripe webhook needs the RAW body to verify the signature, so it is mounted before express.json().
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json', limit: '1mb' }), billing.webhook);
+app.use(express.json({ limit: '300kb' }));
+app.use(cookieParser());
+app.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 600, standardHeaders: true, legacyHeaders: false }));
+app.use(auth.loadUser);
+// CSRF defence: state-changing API calls must be JSON with a custom header. Browsers cannot send this cross-site (no CORS is enabled).
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  if (req.get('x-ev') !== '1' || !req.is('application/json')) return res.status(403).json({ error: 'Bad request' });
+  next();
+});
+const strict = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const aiLimit = rateLimit({ windowMs: 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
+app.use('/api/auth', strict, auth.router);
+app.use('/api/billing', billing.router);
+app.use('/api/ai', aiLimit, require('./ai').router);
+const mfaLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 15, standardHeaders: true, legacyHeaders: false });
+app.use('/api/admin-2fa', mfaLimit, require('./mfa').router);
+app.use('/api/admin', require('./admin').router);
+app.use('/api', require('./account').router);
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+app.use((req, res, next) => { if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store'); next(); });
+app.use(express.static(path.join(__dirname, '..', 'public'), { extensions: ['html'] }));
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  const status = err.status && err.status < 600 ? err.status : 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({ error: err.expose ? err.message : 'Something went wrong' });
+});
+app.listen(cfg.port, () => console.log(`Everest AI backend listening on ${cfg.port}`));
+
+===== FILE: src/totp.js =====
+'use strict';
+// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) for administrator two-factor authentication, plus AES-256-GCM
+// encryption so the TOTP secret is never stored in plain text. Pure functions: no database access.
+const crypto = require('crypto');
+const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function b32encode(buf) {
+  let bits = 0, val = 0, out = '';
+  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += ALPHA[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += ALPHA[(val << (5 - bits)) & 31];
+  return out;
+}
+function b32decode(str) {
+  const s = String(str).replace(/=+$/, '').replace(/\s/g, '').toUpperCase();
+  let bits = 0, val = 0; const out = [];
+  for (const ch of s) {
+    const i = ALPHA.indexOf(ch);
+    if (i < 0) throw new Error('Invalid base32');
+    val = (val << 5) | i; bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+const generateSecret = () => b32encode(crypto.randomBytes(20));
+function hotp(key, counter) {
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
+  const h = crypto.createHmac('sha1', key).update(msg).digest();
+  const o = h[19] & 15;
+  const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(n % 1e6).padStart(6, '0');
+}
+// Returns the matched time step (a number) or null. Accepts +/- `window` steps of clock drift.
+function verify(secretB32, code, nowMs = Date.now(), window = 1) {
+  const c = String(code === undefined || code === null ? '' : code).trim();
+  if (!/^\d{6}$/.test(c)) return null;
+  const key = b32decode(secretB32), step = Math.floor(nowMs / 30000);
+  for (let d = -window; d <= window; d++) {
+    if (crypto.timingSafeEqual(Buffer.from(hotp(key, step + d)), Buffer.from(c))) return step + d;
+  }
+  return null;
+}
+function otpauthUri(email, secret) {
+  const issuer = 'The Mt. Everest AI';
+  return `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(email)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+function encrypt(plain, keyHex) {
+  const key = Buffer.from(keyHex, 'hex');
+  if (key.length !== 32) throw new Error('TOTP_ENC_KEY must be 64 hex characters');
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+  return ['v1', iv.toString('base64'), c.getAuthTag().toString('base64'), ct.toString('base64')].join('.');
+}
+function decrypt(blob, keyHex) {
+  const [v, iv, tag, ct] = String(blob).split('.');
+  if (v !== 'v1') throw new Error('Unknown secret format');
+  const d = crypto.createDecipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), Buffer.from(iv, 'base64'));
+  d.setAuthTag(Buffer.from(tag, 'base64'));
+  return Buffer.concat([d.update(Buffer.from(ct, 'base64')), d.final()]).toString('utf8');
+}
+const MFA_FRESH_MS = 12 * 3600 * 1000;
+const mfaFresh = (mfaAt, now = Date.now()) => !!mfaAt && now - new Date(mfaAt).getTime() < MFA_FRESH_MS && new Date(mfaAt).getTime() <= now + 1000;
+module.exports = { b32encode, b32decode, generateSecret, hotp, verify, otpauthUri, encrypt, decrypt, mfaFresh, MFA_FRESH_MS };
+
+===== FILE: src/util.js =====
+'use strict';
+const db = require('./db');
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const httpErr = (status, message) => Object.assign(new Error(message), { status, expose: true });
+async function audit(req, action, detail) {
+  try {
+    await db.query('insert into audit_log(user_id, action, detail, ip) values($1,$2,$3,$4)',
+      [req.user ? req.user.id : null, action, detail ? JSON.stringify(detail) : null, req.ip]);
+  } catch (e) { console.error('audit failed', e.message); }
+}
+module.exports = { wrap, httpErr, audit };
+
+===== FILE: scripts/make-admin.js =====
+'use strict';
+// Usage: npm run make-admin -- you@example.com   (register that account first)
+require('dotenv').config();
+const { pool } = require('../src/db');
+const email = (process.argv[2] || '').trim().toLowerCase();
+if (!email) { console.error('Usage: npm run make-admin -- you@example.com'); process.exit(1); }
+pool.query('update users set is_admin = true where email = $1 returning id, email', [email])
+  .then((r) => { console.log(r.rowCount ? `Admin enabled for ${r.rows[0].email}` : 'No user with that email. Register first.'); return pool.end(); })
+  .catch((e) => { console.error(e.message); process.exit(1); });
+
+===== FILE: scripts/reset-2fa.js =====
+'use strict';
+// Use if the administrator loses their authenticator app. Usage: npm run reset-2fa -- you@example.com
+require('dotenv').config();
+const { pool } = require('../src/db');
+const email = (process.argv[2] || '').trim().toLowerCase();
+if (!email) { console.error('Usage: npm run reset-2fa -- you@example.com'); process.exit(1); }
+(async () => {
+  const r = await pool.query('update users set totp_enabled = false, totp_secret_enc = null, totp_last_step = null where email = $1 returning id', [email]);
+  if (r.rowCount) await pool.query('update sessions set mfa_at = null where user_id = $1', [r.rows[0].id]);
+  console.log(r.rowCount ? 'Two-factor reset. Sign in and set it up again at /admin.html' : 'No user with that email.');
+  await pool.end();
+})().catch((e) => { console.error(e.message); process.exit(1); });
+
+===== FILE: scripts/stripe-setup.js =====
+'use strict';
+// Creates (or reuses) Stripe Products and Prices from src/plans.js. Safe to run repeatedly.
+require('dotenv').config();
+const Stripe = require('stripe');
+const { PLANS, INTERVALS, paidPlanKeys, lookupKey, priceCents } = require('../src/plans');
+const key = process.env.STRIPE_SECRET_KEY;
+if (!key) { console.error('Set STRIPE_SECRET_KEY in .env first.'); process.exit(1); }
+if (key.startsWith('sk_live') && !process.argv.includes('--live')) {
+  console.error('This is a LIVE key. Re-run with --live only when you are ready to create live prices.'); process.exit(1);
+}
+const stripe = new Stripe(key, { apiVersion: '2024-06-20' });
+(async () => {
+  for (const plan of paidPlanKeys()) {
+    const found = await stripe.products.search({ query: `metadata['everest_plan']:'${plan}' AND active:'true'` });
+    const product = found.data[0] || await stripe.products.create({ name: `The Mt. Everest AI ${PLANS[plan].name}`, metadata: { everest_plan: plan } });
+    for (const interval of INTERVALS) {
+      const lk = lookupKey(plan, interval), cents = priceCents(plan, interval);
+      const existing = (await stripe.prices.list({ lookup_keys: [lk], active: true, limit: 1 })).data[0];
+      const want = interval === 'yearly' ? 'year' : 'month';
+      if (existing && existing.unit_amount === cents && existing.currency === 'usd' && existing.recurring && existing.recurring.interval === want) {
+        console.log('ok     ', lk, `$${(cents / 100).toFixed(2)}`); continue;
+      }
+      await stripe.prices.create({ product: product.id, currency: 'usd', unit_amount: cents, recurring: { interval: want }, lookup_key: lk, transfer_lookup_key: true });
+      console.log(existing ? 'updated' : 'created', lk, `$${(cents / 100).toFixed(2)}`);
+    }
+  }
+  console.log('Done. Prices in Stripe now match src/plans.js.');
+})().catch((e) => { console.error(e.message); process.exit(1); });
+
+===== FILE: test-helpers/setup.js =====
+'use strict';
+// Test-only helper: lets unit tests run WITHOUT installing dependencies or a database by stubbing external packages.
+const Module = require('module');
+const stubs = {};
+const orig = Module._load;
+Module._load = function (request, parent, isMain) { return Object.prototype.hasOwnProperty.call(stubs, request) ? stubs[request] : orig.apply(this, arguments); };
+const noop = () => {};
+const router = { post: noop, get: noop, put: noop, delete: noop, use: noop };
+stubs.pg = { Pool: class {} };
+stubs.dotenv = { config: noop };
+stubs.bcryptjs = { hashSync: () => 'hash', hash: noop, compare: noop };
+stubs.express = Object.assign(() => ({}), { Router: () => router });
+process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_unit';
+process.env.STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || 'whsec_unit';
+const res = () => ({ code: 200, body: undefined, status(c) { this.code = c; return this; }, json(o) { this.body = o; return this; }, send(s) { this.body = s; return this; } });
+module.exports = { stubs, res };
+
+===== FILE: test/admin-ai.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+require('../test-helpers/setup');
+const { filter } = require('../src/admin');
+const { validateQuiz } = require('../src/ai');
+
+test('admin filter builds parameterised SQL (no user input in the SQL text)', () => {
+  const f = filter({ status: 'failed', q: "x'; drop table payments;--", from: '2026-01-01', to: '2026-01-31' });
+  assert.ok(!f.where.includes('drop table'));
+  assert.strictEqual(f.params.length, 4);
+  assert.ok(f.params[1].includes('drop table'));
+});
+test('admin filter ignores invalid status and dates', () => {
+  const f = filter({ status: 'weird', from: '2026-1-1', to: 'tomorrow' });
+  assert.strictEqual(f.params.length, 0);
+});
+test('admin filter escapes LIKE wildcards', () => {
+  const f = filter({ q: '100%_' });
+  assert.strictEqual(f.params[0], '%100\\%\\_%');
+});
+const good = JSON.stringify([1, 2, 3].map((i) => ({ q: 'Q' + i, o: ['a', 'b', 'c', 'd'], a: i % 4 })));
+test('validateQuiz accepts well-formed output, including surrounding prose', () => {
+  assert.strictEqual(validateQuiz('Here you go:\n' + good, 3).length, 3);
+});
+test('validateQuiz rejects wrong counts and malformed items', () => {
+  assert.strictEqual(validateQuiz(good, 5), null);
+  assert.strictEqual(validateQuiz('not json', 1), null);
+  assert.strictEqual(validateQuiz(JSON.stringify([{ q: 'x', o: ['a', 'b'], a: 0 }]), 1), null);
+  assert.strictEqual(validateQuiz(JSON.stringify([{ q: 'x', o: ['a', 'b', 'c', 'd'], a: 4 }]), 1), null);
+});
+
+===== FILE: test/csv.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { csvCell, toCsv } = require('../src/csv');
+
+test('quotes cells with commas, quotes and newlines', () => {
+  assert.strictEqual(csvCell('a,b'), '"a,b"');
+  assert.strictEqual(csvCell('say "hi"'), '"say ""hi"""');
+  assert.strictEqual(csvCell('x\ny'), '"x\ny"');
+  assert.strictEqual(csvCell(null), '');
+});
+test('neutralises spreadsheet formula injection', () => {
+  for (const s of ['=1+1', '+SUM(A1)', '-2', '@cmd']) assert.ok(csvCell(s).startsWith("'"), s);
+  assert.strictEqual(csvCell('normal'), 'normal');
+});
+test('builds rows with header', () => {
+  const out = toCsv([{ a: 1, b: 'x,y' }], [{ label: 'A', key: 'a' }, { label: 'B', key: 'b' }]);
+  assert.strictEqual(out, 'A,B\r\n1,"x,y"\r\n');
+});
+
+===== FILE: test/entitlements.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { effectivePlan, checkQuizCount, getEntitlement } = require('../src/entitlements');
+
+const future = new Date(Date.now() + 10 * 864e5).toISOString();
+test('no subscription means free', () => assert.strictEqual(effectivePlan(null), 'free'));
+test('active and trialing grant the plan', () => {
+  assert.strictEqual(effectivePlan({ status: 'active', plan: 'pro', current_period_end: future }), 'pro');
+  assert.strictEqual(effectivePlan({ status: 'trialing', plan: 'max', current_period_end: future }), 'max');
+});
+test('canceled, past_due, unpaid, incomplete give no premium', () => {
+  for (const s of ['canceled', 'past_due', 'unpaid', 'incomplete', 'incomplete_expired', 'paused'])
+    assert.strictEqual(effectivePlan({ status: s, plan: 'ultra', current_period_end: future }), 'free', s);
+});
+test('expired period beyond the 3-day grace gives free', () => {
+  const old = new Date(Date.now() - 5 * 864e5).toISOString();
+  const recent = new Date(Date.now() - 1 * 864e5).toISOString();
+  assert.strictEqual(effectivePlan({ status: 'active', plan: 'pro', current_period_end: old }), 'free');
+  assert.strictEqual(effectivePlan({ status: 'active', plan: 'pro', current_period_end: recent }), 'pro');
+});
+test('unknown or free plan names never grant premium', () => {
+  assert.strictEqual(effectivePlan({ status: 'active', plan: 'gold', current_period_end: future }), 'free');
+  assert.strictEqual(effectivePlan({ status: 'active', plan: 'free', current_period_end: future }), 'free');
+});
+test('quiz size is limited by plan', () => {
+  assert.strictEqual(checkQuizCount('free', 5).ok, true);
+  assert.strictEqual(checkQuizCount('free', 10).ok, false);
+  assert.strictEqual(checkQuizCount('pro', 10).ok, true);
+  assert.strictEqual(checkQuizCount('pro', 20).ok, false);
+  assert.strictEqual(checkQuizCount('ultra', 20).ok, true);
+  assert.strictEqual(checkQuizCount('max', 50).ok, true);
+  assert.strictEqual(checkQuizCount('max', 7).ok, false);
+});
+test('getEntitlement reads the subscription row', async () => {
+  const db = { query: async () => ({ rows: [{ plan: 'ultra', billing_interval: 'yearly', status: 'active', current_period_end: future, cancel_at_period_end: true }] }) };
+  const e = await getEntitlement(db, 1);
+  assert.strictEqual(e.plan, 'ultra'); assert.strictEqual(e.planIndex, 2); assert.strictEqual(e.cancelAtPeriodEnd, true); assert.strictEqual(e.limits.maxQuiz, 20);
+  const free = await getEntitlement({ query: async () => ({ rows: [] }) }, 1);
+  assert.strictEqual(free.plan, 'free'); assert.strictEqual(free.limits.aiPerDay, 10);
+});
+
+===== FILE: test/plans.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { PLANS, priceCents, lookupKey, parseLookupKey, paidPlanKeys } = require('../src/plans');
+
+test('prices match the agreed price list (US cents)', () => {
+  assert.strictEqual(PLANS.free.monthly, 0);
+  assert.deepStrictEqual([priceCents('pro', 'monthly'), priceCents('pro', 'yearly')], [199, 1999]);
+  assert.deepStrictEqual([priceCents('ultra', 'monthly'), priceCents('ultra', 'yearly')], [299, 2999]);
+  assert.deepStrictEqual([priceCents('max', 'monthly'), priceCents('max', 'yearly')], [499, 4999]);
+});
+test('invalid plan or interval has no price', () => {
+  assert.strictEqual(priceCents('free', 'monthly'), null);
+  assert.strictEqual(priceCents('gold', 'monthly'), null);
+  assert.strictEqual(priceCents('pro', 'weekly'), null);
+});
+test('lookup keys round-trip', () => {
+  for (const p of paidPlanKeys()) for (const i of ['monthly', 'yearly']) assert.deepStrictEqual(parseLookupKey(lookupKey(p, i)), { plan: p, interval: i });
+  assert.strictEqual(parseLookupKey('something_else'), null);
+  assert.strictEqual(parseLookupKey(null), null);
+});
+
+===== FILE: test/security.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const totp = require('../src/totp');
+const { isLocked, nextFailState, LOCK_MS } = require('../src/lockout');
+
+// RFC 6238 Appendix B test vectors (SHA-1, secret "12345678901234567890"), last 6 digits of the published 8-digit codes.
+const RFC_SECRET = totp.b32encode(Buffer.from('12345678901234567890'));
+test('base32 matches the known encoding and round-trips', () => {
+  assert.strictEqual(RFC_SECRET, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+  assert.strictEqual(totp.b32decode(RFC_SECRET).toString(), '12345678901234567890');
+  const r = require('crypto').randomBytes(20); assert.ok(totp.b32decode(totp.b32encode(r)).equals(r));
+});
+test('TOTP matches the RFC 6238 test vectors', () => {
+  const key = totp.b32decode(RFC_SECRET);
+  for (const [t, code] of [[59, '287082'], [1111111109, '081804'], [1111111111, '050471'], [1234567890, '005924'], [2000000000, '279037'], [20000000000, '353130']])
+    assert.strictEqual(totp.hotp(key, Math.floor(t / 30)), code, 'time ' + t);
+});
+test('verify accepts the current code and +/-1 step, rejects others', () => {
+  const now = 1111111109 * 1000;
+  assert.strictEqual(totp.verify(RFC_SECRET, '081804', now), Math.floor(1111111109 / 30));
+  assert.notStrictEqual(totp.verify(RFC_SECRET, '081804', now + 30000), null);
+  assert.strictEqual(totp.verify(RFC_SECRET, '081804', now + 120000), null);
+  assert.strictEqual(totp.verify(RFC_SECRET, '000000', now), null);
+  assert.strictEqual(totp.verify(RFC_SECRET, 'abc123', now), null);
+  assert.strictEqual(totp.verify(RFC_SECRET, undefined, now), null);
+});
+test('secret encryption round-trips and detects tampering or a wrong key', () => {
+  const key = require('crypto').randomBytes(32).toString('hex'), secret = totp.generateSecret();
+  const blob = totp.encrypt(secret, key);
+  assert.ok(!blob.includes(secret));
+  assert.strictEqual(totp.decrypt(blob, key), secret);
+  const parts = blob.split('.'); parts[3] = Buffer.from('tampered').toString('base64');
+  assert.throws(() => totp.decrypt(parts.join('.'), key));
+  assert.throws(() => totp.decrypt(blob, require('crypto').randomBytes(32).toString('hex')));
+  assert.throws(() => totp.encrypt('x', 'short'));
+});
+test('2FA freshness window is 12 hours and rejects missing or future timestamps', () => {
+  const now = Date.now();
+  assert.strictEqual(totp.mfaFresh(null, now), false);
+  assert.strictEqual(totp.mfaFresh(new Date(now - 3600e3), now), true);
+  assert.strictEqual(totp.mfaFresh(new Date(now - 13 * 3600e3), now), false);
+  assert.strictEqual(totp.mfaFresh(new Date(now + 3600e3), now), false);
+});
+test('otpauth URI contains the issuer and secret', () => {
+  const u = totp.otpauthUri('me@example.com', 'ABC234');
+  assert.ok(u.startsWith('otpauth://totp/') && u.includes('secret=ABC234') && u.includes('me%40example.com'));
+});
+test('lockout: 5th consecutive failure locks for 15 minutes', () => {
+  let f = 0, s;
+  for (let i = 0; i < 4; i++) { s = nextFailState(f); assert.strictEqual(s.lockedUntil, null); f = s.failed; }
+  const now = Date.now(); s = nextFailState(f, now);
+  assert.strictEqual(s.failed, 0); assert.strictEqual(s.lockedUntil.getTime(), now + LOCK_MS);
+  assert.strictEqual(isLocked(s.lockedUntil, now + 1000), true);
+  assert.strictEqual(isLocked(s.lockedUntil, now + LOCK_MS + 1), false);
+  assert.strictEqual(isLocked(null), false);
+});
+
+===== FILE: test/webhook.test.js =====
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { stubs, res } = require('../test-helpers/setup');
+
+let nextEvent; const subs = {};
+const fakeStripe = {
+  webhooks: { constructEvent: (body, sig) => { if (sig !== 'good') throw new Error('bad signature'); return nextEvent; } },
+  subscriptions: { retrieve: async (id) => subs[id] },
+  invoices: { retrieve: async () => { throw new Error('stripe down'); } },
+  charges: { retrieve: async () => ({ id: 'ch_1', amount_refunded: 100 }) },
+  disputes: { retrieve: async () => ({ id: 'dp_1', charge: 'ch_1', payment_intent: 'pi_1', amount: 199, currency: 'usd', status: 'needs_response', reason: 'fraudulent', evidence_details: { due_by: 1900000000 } }) },
+};
+stubs.stripe = class { constructor() { return fakeStripe; } };
+const db = require('../src/db');
+const events = new Map(); const writes = [];
+db.query = async (sql, p) => {
+  if (sql.includes('insert into stripe_events')) { if (events.has(p[0])) return { rowCount: 0, rows: [] }; events.set(p[0], false); return { rowCount: 1, rows: [{ id: p[0] }] }; }
+  if (sql.includes('select processed_at from stripe_events')) return { rowCount: 1, rows: [{ processed_at: events.get(p[0]) ? new Date() : null }] };
+  if (sql.includes('update stripe_events set processed_at')) { events.set(p[0], true); return { rowCount: 1, rows: [] }; }
+  if (sql.includes('from users where')) return { rowCount: 1, rows: [{ id: 7 }] };
+  if (sql.includes('insert into subscriptions')) { writes.push({ sub: p }); return { rowCount: 1, rows: [] }; }
+  if (sql.includes('insert into disputes')) { writes.push({ dispute: p }); return { rowCount: 1, rows: [] }; }
+  if (sql.includes('update payments set refunded_cents')) { writes.push({ refund: p }); return { rowCount: 1, rows: [] }; }
+  throw new Error('unexpected SQL: ' + sql.slice(0, 50));
+};
+const billing = require('../src/billing');
+const req = (sig = 'good') => ({ body: Buffer.from('{}'), headers: { 'stripe-signature': sig } });
+const sub = (lookup) => ({ id: 'sub_1', customer: 'cus_1', status: 'active', metadata: { user_id: '7' }, current_period_end: 1900000000, cancel_at_period_end: false, canceled_at: null,
+  items: { data: [{ price: { lookup_key: lookup, unit_amount: 199, currency: 'usd' } }] } });
+
+test('rejects an invalid signature and does nothing', async () => {
+  const r = res(); await billing.webhook(req('bad'), r);
+  assert.strictEqual(r.code, 400); assert.strictEqual(events.size, 0);
+});
+test('subscription event activates the plan from the verified Stripe object', async () => {
+  subs.sub_1 = sub('everest_pro_monthly');
+  nextEvent = { id: 'evt_1', type: 'customer.subscription.created', data: { object: { id: 'sub_1' } } };
+  const r = res(); await billing.webhook(req(), r);
+  assert.strictEqual(r.code, 200); assert.strictEqual(writes.length, 1);
+  const p = writes[0].sub; assert.deepStrictEqual([p[1], p[3], p[4], p[5]], [7, 'pro', 'monthly', 'active']);
+  assert.strictEqual(events.get('evt_1'), true);
+});
+test('a duplicate delivery is ignored (idempotent)', async () => {
+  const r = res(); await billing.webhook(req(), r);
+  assert.deepStrictEqual(r.body, { duplicate: true }); assert.strictEqual(writes.length, 1);
+});
+test('a subscription with an unknown price is ignored, never granting premium', async () => {
+  subs.sub_1 = sub('someone_elses_price');
+  nextEvent = { id: 'evt_2', type: 'customer.subscription.updated', data: { object: { id: 'sub_1' } } };
+  const r = res(); await billing.webhook(req(), r);
+  assert.strictEqual(r.code, 200); assert.strictEqual(writes.length, 1);
+});
+test('a processing failure returns 500 so Stripe retries, and is not marked processed', async () => {
+  nextEvent = { id: 'evt_3', type: 'invoice.paid', data: { object: { id: 'in_1' } } };
+  const r = res(); await billing.webhook(req(), r);
+  assert.strictEqual(r.code, 500); assert.strictEqual(events.get('evt_3'), false);
+  const r2 = res(); await billing.webhook(req(), r2);
+  assert.strictEqual(r2.code, 500); // retried, not treated as duplicate
+});
+test('refund event updates the refunded amount', async () => {
+  nextEvent = { id: 'evt_4', type: 'charge.refunded', data: { object: { id: 'ch_1' } } };
+  const r = res(); await billing.webhook(req(), r);
+  assert.strictEqual(r.code, 200); assert.deepStrictEqual(writes[writes.length - 1].refund, [100, 'ch_1']);
+});
+test('dispute events are recorded from the verified Stripe object', async () => {
+  nextEvent = { id: 'evt_5', type: 'charge.dispute.created', data: { object: { id: 'dp_1' } } };
+  const r = res(); await billing.webhook(req(), r);
+  assert.strictEqual(r.code, 200);
+  const d = writes[writes.length - 1].dispute;
+  assert.deepStrictEqual([d[0], d[1], d[3], d[5]], ['dp_1', 'ch_1', 199, 'needs_response']);
+});
+
+===== FILE: public/style.css =====
+:root{color-scheme:light dark;--bg:#f3f5fc;--card:#fff;--ink:#0d1226;--mut:#5b6690;--line:#dde2f2;--acc:#3d6bff;--vio:#7c4dff;--ok:#0f9d73;--bad:#e5484d}
+@media(prefers-color-scheme:dark){:root{--bg:#04060d;--card:#0d1327;--ink:#eef1ff;--mut:#98a3cc;--line:#1f2a4d;--acc:#4d8bff;--vio:#8b5cff;--ok:#2ad4a0;--bad:#ff6b73}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif;line-height:1.5}
+.wrap{max-width:960px;margin:0 auto;padding:20px}h1{margin:.2em 0;font-size:28px}h2{margin:.2em 0 .5em;font-size:20px}.sub{color:var(--mut);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.btn{display:inline-block;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer;color:#fff;background:linear-gradient(135deg,var(--acc),var(--vio));text-decoration:none}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}.btn:disabled{opacity:.5;cursor:not-allowed}
+input,select{width:100%;border:1px solid var(--line);border-radius:10px;padding:11px;background:var(--bg);color:var(--ink);font-size:15px;margin:6px 0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:0 1 auto}.msg{padding:10px 12px;border-radius:10px;margin:10px 0;font-size:14px;background:var(--card);border:1px solid var(--line)}.msg.err{border-color:var(--bad)}.msg.ok{border-color:var(--ok)}
+.price{font-size:30px;font-weight:800}.cur{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc) inset}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mut);font-weight:600}.scroll{overflow-x:auto}
+.big{font-size:26px;font-weight:800}.k{color:var(--mut);font-size:12px}
+
+===== FILE: public/common.js =====
+'use strict';
+// Shared helpers. All dynamic text is inserted with textContent (never innerHTML) to prevent XSS.
+function api(path, method, body) {
+  return fetch(path, { method: method || 'GET', headers: { 'Content-Type': 'application/json', 'x-ev': '1' }, credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body) })
+    .then((r) => r.json().catch(() => ({})).then((j) => { if (!r.ok) { const e = new Error(j.error || 'Request failed'); e.status = r.status; e.code = j.code; throw e; } return j; }));
+}
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (cls) e.className = cls; return e; }
+function usd(cents) { return '$' + (Number(cents || 0) / 100).toFixed(2); }
+function notice(box, text, kind) { box.replaceChildren(); if (!text) return; box.appendChild(el('div', text, 'msg ' + (kind || ''))); }
+
+===== FILE: public/index.html =====
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Mt. Everest AI</title><link rel="stylesheet" href="/style.css"></head><body><div class="wrap" style="max-width:460px">
+<h1>The Mt. Everest AI</h1><p class="sub">AI-adaptive study for AI students. Developed by OLI SANTOSH.</p>
+<div class="card"><div class="row"><button class="btn" id="tl">Sign in</button><button class="btn ghost" id="tr">Create account</button></div>
+<div id="msg"></div>
+<form id="f"><input id="name" placeholder="Name (optional)" autocomplete="name" style="display:none"><input id="email" type="email" placeholder="Email" autocomplete="email" required>
+<input id="pw" type="password" placeholder="Password (10+ characters)" autocomplete="current-password" required minlength="10"><button class="btn" id="go" style="width:100%;margin-top:8px">Sign in</button></form></div>
+<p class="sub">Payments are handled by Stripe. Card details are never entered on or stored by this site. <a href="/pricing.html">See plans</a></p></div>
+<script src="/common.js"></script><script>
+var mode='login',msg=document.getElementById('msg');
+function setMode(m){mode=m;document.getElementById('name').style.display=m==='register'?'block':'none';document.getElementById('go').textContent=m==='register'?'Create account':'Sign in';document.getElementById('pw').autocomplete=m==='register'?'new-password':'current-password';notice(msg,'')}
+document.getElementById('tl').onclick=function(){setMode('login')};document.getElementById('tr').onclick=function(){setMode('register')};
+document.getElementById('f').onsubmit=function(e){e.preventDefault();var g=function(i){return document.getElementById(i).value},b={email:g('email'),password:g('pw')};if(mode==='register')b.name=g('name');
+api('/api/auth/'+mode,'POST',b).then(function(){location.href='/app.html'}).catch(function(x){notice(msg,x.message,'err')})};
+api('/api/me').then(function(){location.href='/app.html'}).catch(function(){});
+</script></body></html>
+
+===== FILE: public/pricing.html =====
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plans - The Mt. Everest AI</title><link rel="stylesheet" href="/style.css"></head><body><div class="wrap">
+<div class="row" style="justify-content:space-between"><h1>Plans</h1><div class="row"><a class="btn ghost" href="/app.html">Back to app</a><button class="btn ghost" id="out" style="display:none">Sign out</button></div></div>
+<p class="sub">Pay securely with a credit or debit card on Stripe's checkout page. Cancel any time from "Manage billing".</p>
+<div id="msg"></div>
+<div class="row"><button class="btn" id="bm">Monthly</button><button class="btn ghost" id="by">Yearly</button><button class="btn ghost" id="mb" style="display:none">Manage billing</button></div>
+<div class="grid" id="plans"></div>
+<p class="sub">Premium access starts only after Stripe confirms your payment to our server. Free Explorer always keeps the core learning features.</p></div>
+<script src="/common.js"></script><script>
+var interval='monthly',plans=[],me=null,msg=document.getElementById('msg');
+function render(){var box=document.getElementById('plans');box.replaceChildren();
+plans.forEach(function(p){var c=el('div',null,'card'+(me&&me.entitlement.plan===p.key?' cur':''));c.appendChild(el('h2',p.name));
+var amt=p[interval];c.appendChild(el('div',amt?usd(amt):'$0','price'));c.appendChild(el('div',amt?(interval==='monthly'?'per month':'per year'):'free forever','sub'));
+var ul=el('div',null,'sub');ul.appendChild(el('div','AI quizzes up to '+p.maxQuiz+' questions'));ul.appendChild(el('div',(p.aiPerDay>9000?'Unlimited':p.aiPerDay)+' AI tutor messages per day'));ul.appendChild(el('div',p.customCards?'Create your own flashcards':'Built-in flashcards'));c.appendChild(ul);
+var b=el('button',null,'btn');b.style.marginTop='10px';b.style.width='100%';
+if(me&&me.entitlement.plan===p.key){b.textContent='Current plan';b.disabled=true;b.className+=' ghost'}
+else if(p.key==='free'){b.textContent='Free Explorer';b.disabled=true;b.className+=' ghost'}
+else{b.textContent='Subscribe with card';b.onclick=function(){if(!me){location.href='/';return}b.disabled=true;api('/api/billing/checkout','POST',{plan:p.key,interval:interval}).then(function(r){location.href=r.url}).catch(function(e){b.disabled=false;notice(msg,e.message,'err')})}}
+c.appendChild(b);box.appendChild(c)})}
+function setI(i){interval=i;document.getElementById('bm').className='btn'+(i==='monthly'?'':' ghost');document.getElementById('by').className='btn'+(i==='yearly'?'':' ghost');render()}
+document.getElementById('bm').onclick=function(){setI('monthly')};document.getElementById('by').onclick=function(){setI('yearly')};
+document.getElementById('mb').onclick=function(){api('/api/billing/portal','POST',{}).then(function(r){location.href=r.url}).catch(function(e){notice(msg,e.message,'err')})};
+document.getElementById('out').onclick=function(){api('/api/auth/logout','POST',{}).then(function(){location.href='/'})};
+function loadMe(){return api('/api/me').then(function(m){me=m;document.getElementById('out').style.display='';document.getElementById('mb').style.display=m.entitlement.status!=='none'?'':'none';render()}).catch(function(){me=null;render()})}
+api('/api/plans').then(function(r){plans=r.plans;return loadMe()});
+var st=new URLSearchParams(location.search).get('status');
+if(st==='cancelled')notice(msg,'Checkout was cancelled. You have not been charged.');
+if(st==='success'){notice(msg,'Thank you! Waiting for Stripe to confirm your payment...','ok');var n=0,t=setInterval(function(){n++;loadMe().then(function(){if(me&&me.entitlement.plan!=='free'){clearInterval(t);notice(msg,'Your '+me.entitlement.planName+' plan is active.','ok')}else if(n>=15){clearInterval(t);notice(msg,'Payment received but not confirmed yet. Refresh in a minute. If it stays free, contact support.')}})},2000)}
+</script></body></html>
+
+===== FILE: public/admin.html =====
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Owner dashboard</title><link rel="stylesheet" href="/style.css"><meta name="robots" content="noindex,nofollow"></head><body><div class="wrap">
+<div class="row" style="justify-content:space-between"><h1>Owner dashboard</h1><a class="btn ghost" href="/app.html">Back to app</a></div>
+<p class="sub">Live data from Stripe webhooks. Times are UTC. Only administrator accounts can load this data.</p><div id="msg"></div><div id="gate"></div>
+<div id="main" style="display:none">
+<div class="grid" id="kpis"></div>
+<div class="card"><h2>Revenue, last 30 days</h2><svg id="chart" viewBox="0 0 600 140" style="width:100%"></svg></div>
+<div class="card"><h2>Payments</h2>
+<div class="row"><input id="q" placeholder="Search email, name, transaction" style="max-width:260px"><select id="st" style="max-width:140px"><option value="">All</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select>
+<input id="from" type="date" style="max-width:160px"><input id="to" type="date" style="max-width:160px"><button class="btn" id="apply">Filter</button><a class="btn ghost" id="csv" href="#">Export CSV</a></div>
+<div class="scroll"><table><thead><tr><th>Date</th><th>Customer</th><th>Plan</th><th>Status</th><th>Amount</th><th>Refunded</th><th>Transaction ID</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="row" style="margin-top:10px"><button class="btn ghost" id="prev">Previous</button><span id="pg" class="sub"></span><button class="btn ghost" id="next">Next</button></div></div>
+<div class="card"><h2>Subscriptions</h2><div class="scroll"><table><thead><tr><th>Customer</th><th>Plan</th><th>Status</th><th>Amount</th><th>Renews / ends</th><th>Cancelling</th></tr></thead><tbody id="subs"></tbody></table></div></div></div></div>
+<script src="/common.js"></script><script>
+var page=1,total=0,msg=document.getElementById('msg');
+function qs(){var p=new URLSearchParams();['q','st','from','to'].forEach(function(id){var v=document.getElementById(id).value;if(v)p.set(id==='st'?'status':id,v)});return p}
+function d(s){return s?new Date(s).toISOString().replace('T',' ').slice(0,16):''}
+function kpi(label,val,note){var c=el('div',null,'card');c.appendChild(el('div',label,'k'));c.appendChild(el('div',val,'big'));if(note)c.appendChild(el('div',note,'k'));document.getElementById('kpis').appendChild(c)}
+function summary(){api('/api/admin/summary').then(function(s){var k=document.getElementById('kpis');k.replaceChildren();var p=s.payments,u=s.subscriptions;
+kpi('Revenue today',usd(p.todayCents));kpi('Revenue this month',usd(p.monthCents));kpi('Gross revenue',usd(p.grossCents),p.successful+' successful payments');kpi('Refunds',usd(p.refundsCents));
+kpi('Stripe fees',usd(p.feesCents),p.feeDataMissingFor?p.feeDataMissingFor+' payments without fee data':'');kpi('Estimated net',usd(p.estimatedNetCents),'gross - refunds - fees');
+kpi('Active subscriptions',String(u.active));kpi('MRR',usd(u.mrrCents),'yearly plans counted as 1/12');kpi('Failed payments',String(p.failed));kpi('Cancelled',String(u.canceled),u.cancelling+' ending at period end');
+kpi('Open disputes',String(s.disputes.open),usd(s.disputes.openCents)+' at stake, '+s.disputes.lost+' lost');kpi('New subscriptions (30d)',String(u.new30));kpi('Cancellations (30d)',String(u.canceled30));kpi('Monthly-plan revenue',usd(p.monthlyPlanGrossCents));kpi('Annual-plan revenue',usd(p.yearlyPlanGrossCents));
+document.getElementById('main').style.display='';
+}).catch(gate)}
+function chart(){api('/api/admin/revenue-by-day').then(function(r){var s=document.getElementById('chart');s.replaceChildren();var mx=Math.max.apply(null,r.days.map(function(x){return x.cents}).concat([1]));
+r.days.forEach(function(x,i){var h=Math.round(x.cents/mx*110),ns='http://www.w3.org/2000/svg',b=document.createElementNS(ns,'rect');b.setAttribute('x',8+i*19.5);b.setAttribute('y',120-h);b.setAttribute('width',14);b.setAttribute('height',Math.max(h,1));b.setAttribute('rx',3);b.setAttribute('fill','#4d8bff');var t=document.createElementNS(ns,'title');t.textContent=x.day+': '+usd(x.cents);b.appendChild(t);s.appendChild(b)})}).catch(function(){})}
+function rows(){var p=qs();p.set('page',page);api('/api/admin/payments?'+p).then(function(r){total=r.total;var tb=document.getElementById('rows');tb.replaceChildren();
+r.rows.forEach(function(x){var tr=el('tr');tr.appendChild(el('td',d(x.paid_at||x.created_at)));tr.appendChild(el('td',(x.customer_name||'')+(x.customer_email?' <'+x.customer_email+'>':'')));tr.appendChild(el('td',(x.plan||'')+' '+(x.billing_interval||'')));tr.appendChild(el('td',x.status));tr.appendChild(el('td',usd(x.amount_cents)+' '+String(x.currency||'').toUpperCase()));tr.appendChild(el('td',x.refunded_cents?usd(x.refunded_cents):''));tr.appendChild(el('td',x.stripe_payment_intent_id||x.stripe_charge_id||x.stripe_invoice_id));tb.appendChild(tr)});
+document.getElementById('pg').textContent='Page '+r.page+' of '+Math.max(1,Math.ceil(r.total/r.pageSize))+' ('+r.total+' payments)';document.getElementById('prev').disabled=page<=1;document.getElementById('next').disabled=page*r.pageSize>=r.total;
+document.getElementById('csv').href='/api/admin/export.csv?'+qs()}).catch(function(){})}
+function subs(){api('/api/admin/subscriptions').then(function(r){var tb=document.getElementById('subs');tb.replaceChildren();r.rows.forEach(function(x){var tr=el('tr');tr.appendChild(el('td',(x.name||'')+(x.email?' <'+x.email+'>':'')));tr.appendChild(el('td',x.plan+' '+x.billing_interval));tr.appendChild(el('td',x.status));tr.appendChild(el('td',usd(x.amount_cents)));tr.appendChild(el('td',d(x.current_period_end)));tr.appendChild(el('td',x.cancel_at_period_end?'yes':''));tb.appendChild(tr)})}).catch(function(){})}
+function reload(){document.getElementById('gate').replaceChildren();notice(msg,'');summary();chart();rows();subs()}
+function codeBox(box,label,path){var i=el('input');i.placeholder='6-digit code';i.inputMode='numeric';i.maxLength=6;i.autocomplete='one-time-code';var b=el('button',label,'btn');b.onclick=function(){api(path,'POST',{code:i.value}).then(reload).catch(function(e){notice(msg,e.message,'err')})};box.appendChild(i);box.appendChild(b)}
+function gate(e){var g=document.getElementById('gate');g.replaceChildren();notice(msg,'');var c=el('div',null,'card');g.appendChild(c);
+if(e.code==='mfa_required'){c.appendChild(el('h2','Two-factor code'));c.appendChild(el('p','Open your authenticator app and enter the current 6-digit code for The Mt. Everest AI.','sub'));codeBox(c,'Verify','/api/admin-2fa/verify')}
+else if(e.code==='mfa_setup'){c.appendChild(el('h2','Set up two-factor authentication'));c.appendChild(el('p','Required for the owner dashboard. Works with Google Authenticator, Microsoft Authenticator, 1Password and similar apps.','sub'));var b=el('button','Start setup','btn');b.onclick=function(){api('/api/admin-2fa/setup','POST',{}).then(function(r){c.replaceChildren();c.appendChild(el('h2','Add this key to your authenticator app'));c.appendChild(el('p','In the app choose "Enter a setup key" (or "Add manually"), name it Everest AI, paste this key, type: time-based.','sub'));var k=el('div',r.secret,'big');k.style.wordBreak='break-all';k.style.fontFamily='monospace';c.appendChild(k);c.appendChild(el('p','Never share this key. Then enter the 6-digit code the app shows:','sub'));codeBox(c,'Enable','/api/admin-2fa/enable')}).catch(function(x){notice(msg,x.message,'err')})};c.appendChild(b)}
+else{g.replaceChildren();notice(msg,e.status===403||e.status===401?'Not authorized. Sign in with the administrator account.':e.message,'err')}}
+document.getElementById('apply').onclick=function(){page=1;rows()};document.getElementById('prev').onclick=function(){page--;rows()};document.getElementById('next').onclick=function(){page++;rows()};
+summary();chart();rows();subs();
+</script></body></html>
+
+===== FILE: public/app.html =====
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The Mt. Everest AI</title>
+<style>
+:root{color-scheme:light;--bg:#f3f5fc;--card:#fff;--ink:#0d1226;--mut:#5b6690;--line:#dde2f2;--acc:#3d6bff;--vio:#7c4dff;--ok:#0f9d73;--bad:#e5484d;--glow:rgba(61,107,255,.18);box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#04060d;--card:#0d1327;--ink:#eef1ff;--mut:#98a3cc;--line:#1f2a4d;--acc:#4d8bff;--vio:#8b5cff;--ok:#2ad4a0;--bad:#ff6b73;--glow:rgba(77,139,255,.25)}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#04060d;--card:#0d1327;--ink:#eef1ff;--mut:#98a3cc;--line:#1f2a4d;--acc:#4d8bff;--vio:#8b5cff;--ok:#2ad4a0;--bad:#ff6b73;--glow:rgba(77,139,255,.25)}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+body{background:radial-gradient(900px 500px at 85% -10%,var(--glow),transparent 60%),radial-gradient(700px 400px at -10% 30%,rgba(139,92,255,.14),transparent 60%),var(--bg);min-height:100vh;padding-bottom:84px}
+.wrap{max-width:560px;margin:0 auto;padding:16px}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.brand{font-weight:800;letter-spacing:.08em;font-size:13.5px}.brand small{display:block;font-weight:600;letter-spacing:.04em;color:var(--mut);font-size:11px;margin-top:2px}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:7px 12px;font-size:12px;font-weight:700}.chip b{color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px}
+h2{margin:0 0 4px;font-size:22px}p.sub{margin:0 0 14px;color:var(--mut);font-size:13px;line-height:1.45}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.tag{border:1px solid var(--line);color:var(--mut);background:transparent;border-radius:999px;padding:6px 11px;font-size:12px;font-weight:700;cursor:pointer}.tag.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.flash{min-height:220px;display:flex;flex-direction:column;justify-content:center;cursor:pointer;background:linear-gradient(var(--card),var(--card)) padding-box,linear-gradient(135deg,var(--acc),var(--vio)) border-box;border:1.5px solid transparent;border-radius:20px;padding:22px;box-shadow:0 10px 40px var(--glow)}
+.flash .topic{font-size:11px;font-weight:800;letter-spacing:.14em;color:var(--vio);text-transform:uppercase;margin-bottom:12px}.flash .q{font-size:20px;font-weight:700;line-height:1.35}.flash .a{font-size:16px;line-height:1.5}.flash .hint{margin-top:16px;font-size:12px;color:var(--mut)}
+.row{display:flex;gap:10px;margin-top:12px}
+.btn{flex:1;border:0;border-radius:14px;padding:14px;font-size:15px;font-weight:800;cursor:pointer;color:#fff;background:linear-gradient(135deg,var(--acc),var(--vio))}.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}.btn.bad{background:var(--bad)}.btn.ok{background:var(--ok);color:#04130e}
+.prog{height:6px;border-radius:6px;background:var(--line);overflow:hidden;margin:4px 0 12px}.prog i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--vio));transition:width .4s}
+.opt{display:block;width:100%;text-align:left;margin-top:8px;padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--ink);font-size:15px;cursor:pointer}.opt.right{border-color:var(--ok);background:rgba(42,212,160,.14)}.opt.wrong{border-color:var(--bad);background:rgba(255,107,115,.14)}
+.timer{display:grid;place-items:center;position:relative;margin:6px 0 16px}.timer svg{width:230px;height:230px;transform:rotate(-90deg)}.timer .t{position:absolute;text-align:center}.timer .t b{font-size:46px;font-variant-numeric:tabular-nums}.timer .t span{display:block;font-size:12px;color:var(--mut)}
+.bar{display:flex;align-items:center;gap:10px;margin:8px 0;font-size:13px}.bar span{width:92px;font-weight:700}.bar .prog{flex:1;margin:0}.bar em{width:36px;text-align:right;color:var(--mut);font-style:normal}
+.coach{background:linear-gradient(135deg,rgba(77,139,255,.16),rgba(139,92,255,.16));border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin-bottom:12px;font-size:14px;line-height:1.5}.coach b{color:var(--acc)}
+.mis{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}.mis:first-of-type{border-top:0}.mis .dot{width:26px;height:26px;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:13px;flex:none}.mis.done .dot{background:var(--ok);border-color:var(--ok);color:#04130e}.mis .tx{flex:1;font-size:14px;font-weight:600}.mis .tx small{display:block;color:var(--mut);font-weight:500;margin-top:2px}.mis button{border:1px solid var(--line);background:transparent;color:var(--acc);border-radius:10px;padding:7px 10px;font-weight:800;font-size:12px;cursor:pointer}
+#cv{width:100%;height:370px;border-radius:18px;background:#03040a;touch-action:none;display:block;border:1px solid var(--line)}
+nav{position:fixed;left:0;right:0;bottom:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(14px);border-top:1px solid var(--line);display:flex;justify-content:center;padding:8px 8px calc(8px + env(safe-area-inset-bottom,0px))}
+nav .in{display:flex;width:100%;max-width:560px}nav button{flex:1;border:0;background:transparent;color:var(--mut);font-size:11px;font-weight:700;padding:6px 0;cursor:pointer}nav button svg{display:block;margin:0 auto 3px;width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}nav button.on{color:var(--acc)}
+.toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:999px;font-size:13px;font-weight:700;opacity:0;transition:.3s;pointer-events:none;z-index:9;max-width:90vw;text-align:center}.toast.on{opacity:1;transform:translateX(-50%)}
+.big{font-size:34px;font-weight:800}.msg{max-width:88%;padding:11px 14px;border-radius:16px;margin:8px 0;font-size:14.5px;line-height:1.5}.msg.u{margin-left:auto;background:linear-gradient(135deg,var(--acc),var(--vio));color:#fff;border-bottom-right-radius:4px}.msg.a{background:var(--card);border:1px solid var(--line);border-bottom-left-radius:4px}.dev{text-align:center;color:var(--mut);font-size:11px;line-height:1.6;margin-top:18px}.dev b{color:var(--ink);letter-spacing:.12em}.bg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.b{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:9px;opacity:.5;font-size:12px;font-weight:700}.b.on{opacity:1;border-color:var(--acc);background:rgba(77,139,255,.12)}.b i{font-style:normal;font-size:16px}.b small{display:block;color:var(--mut);font-weight:500;font-size:10.5px}
+body::before{content:"";position:fixed;inset:-20%;z-index:-1;pointer-events:none;background:radial-gradient(40% 30% at 20% 20%,rgba(139,92,255,.28),transparent),radial-gradient(35% 30% at 80% 70%,rgba(61,139,255,.24),transparent),radial-gradient(25% 25% at 70% 10%,rgba(255,122,200,.12),transparent);filter:blur(30px);animation:drift 20s ease-in-out infinite alternate}
+@keyframes drift{from{transform:translate3d(-3%,-2%,0) scale(1)}to{transform:translate3d(3%,3%,0) scale(1.12)}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+#app.in>*{animation:fadeUp .5s cubic-bezier(.2,.8,.2,1) both}#app.in>*:nth-child(2){animation-delay:.05s}#app.in>*:nth-child(3){animation-delay:.1s}#app.in>*:nth-child(4){animation-delay:.15s}#app.in>*:nth-child(n+5){animation-delay:.2s}
+body{padding-bottom:104px}
+h2{font-size:26px;letter-spacing:-.02em;background:linear-gradient(90deg,var(--ink),var(--acc) 70%,var(--vio));-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+.brand{background:linear-gradient(90deg,var(--ink),var(--acc));-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}.brand small{-webkit-text-fill-color:var(--mut)}
+.card,.chip,.coach,.opt,.b{backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.card{background:color-mix(in srgb,var(--card) 72%,transparent);border-radius:22px;border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);box-shadow:0 8px 32px rgba(0,0,0,.16)}
+.flash{border-radius:28px;box-shadow:0 18px 60px var(--glow)}
+.btn{border-radius:16px;box-shadow:0 8px 24px var(--glow);transition:transform .15s,box-shadow .2s}.btn.ghost{box-shadow:none}
+.btn:active,.tag:active,.opt:active,nav button:active{transform:scale(.96)}.tag,.opt{transition:transform .15s,background .2s,border-color .2s}
+.prog{height:8px;border-radius:8px}.prog i{box-shadow:0 0 14px var(--acc);border-radius:8px}
+nav{left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));border-radius:28px;border:1px solid color-mix(in srgb,var(--ink) 12%,transparent);padding:6px;box-shadow:0 16px 48px rgba(0,0,0,.4);background:color-mix(in srgb,var(--bg) 70%,transparent)}
+nav .in{margin:0 auto}nav button{border-radius:20px;transition:background .2s,color .2s}nav button.on{background:color-mix(in srgb,var(--acc) 20%,transparent)}
+.zn{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:14px;border:1px solid transparent;margin-top:6px;opacity:.5}.zn.cur{opacity:1;border-color:var(--acc);background:color-mix(in srgb,var(--acc) 14%,transparent)}.zn.done{opacity:.85}.zn i{font-style:normal;font-size:22px;width:28px;text-align:center}.zn span{flex:1;font-size:14px;font-weight:700}.zn span small{display:block;color:var(--mut);font-weight:500;font-size:11.5px;margin-top:2px}.zn em{font-style:normal;font-size:12px;font-weight:800;color:var(--ok)}
+@media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
+</style></head><body>
+<div class="wrap"><header><div class="brand">THE MT. EVEREST AI<small>AI-adaptive study · Developed by OLI SANTOSH</small></div><div class="chip" id="xpchip"></div></header><main id="app"></main><div class="dev">Designed &amp; developed by <b>OLI SANTOSH</b><br>The Mt. Everest AI · AI-adaptive learning concept</div></div>
+<nav><div class="in" id="nav"></div></nav><div class="toast" id="toast"></div>
+<script>
+var TOP=["ML","Deep Learning","NLP","Evaluation","Maths"],COL=["#4d8bff","#8b5cff","#5ac8ff","#ff7ac8","#ffc15e"],STR=["Crystal Library","Neural Spire","Language Beacon","Metrics Observatory","Vector Forge"];
+var CARDS=[
+["ML","What is overfitting?","The model learns noise in the training data and fails to generalise. Fix it with regularisation, more data or early stopping."],
+["ML","Explain the bias–variance tradeoff.","Simple models have high bias and underfit. Complex models have high variance and overfit. Aim for the balance."],
+["ML","What is the gradient descent update rule?","θ ← θ − α∇J(θ). Step against the gradient, scaled by the learning rate α."],
+["ML","Supervised vs unsupervised learning?","Supervised uses labelled targets. Unsupervised finds structure without labels, e.g. clustering or PCA."],
+["Deep Learning","What does backpropagation do?","It applies the chain rule to compute the loss gradient for every weight, layer by layer."],
+["Deep Learning","Why is ReLU often preferred over sigmoid?","It is cheap and does not saturate for positive inputs, so gradients vanish less."],
+["Deep Learning","What is dropout?","Randomly zeroing units during training to reduce co-adaptation and overfitting."],
+["NLP","What is self-attention?","Each token weighs every other token using query–key similarity to build context-aware representations."],
+["NLP","What are embeddings?","Dense vectors where items with similar meaning sit close together."],
+["Evaluation","Precision vs recall?","Precision = TP/(TP+FP). Recall = TP/(TP+FN)."],
+["Evaluation","Why keep a validation set?","To tune hyperparameters and spot overfitting without touching the test set."],
+["Maths","Why is the dot product central in ML?","It measures similarity and powers linear layers: y = w·x + b."],
+["Maths","What does the gradient of a function tell you?","The direction of steepest increase. Its negative is the direction of steepest descent."]].map(function(c){return{t:c[0],q:c[1],a:c[2]}});
+var QUIZ=[
+["Deep Learning","Which technique helps reduce overfitting in neural nets?",["Adding more layers","Dropout","A higher learning rate","Removing the validation set"],1],
+["Evaluation","A spam filter must avoid blocking real emails. Which metric matters most?",["Recall","Loss","Precision","Epoch count"],2],
+["ML","What does the learning rate control?",["Number of layers","Step size of each update","Batch contents","Label noise"],1],
+["NLP","Which architecture is built around self-attention?",["Transformer","k-NN","Linear regression","Decision stump"],0],
+["ML","k-means is an example of…",["Supervised classification","Reinforcement learning","Unsupervised clustering","Time-series forecasting"],2],
+["Deep Learning","Backpropagation relies mainly on…",["The chain rule","Random search","Bayes’ rule","Gradient clipping only"],0],
+["Maths","The gradient of a function points toward…",["The minimum","Steepest increase","Zero change","The mean"],1],
+["Evaluation","Accuracy is misleading when…",["Classes are imbalanced","Data is normalised","The model is small","Labels are numeric"],0],
+["NLP","Word embeddings map words to…",["One-hot flags","Dense vectors","Parse trees","Character counts"],1]].map(function(q){return{t:q[0],q:q[1],o:q[2],a:q[3]}});
+var DAY=864e5,S={hist:{},xp:0,box:{},due:{},tq:{},streak:0,last:"",day:"",ms:[],fm:0,bd:[],boss:0,ace:0};
+try{var raw=localStorage.getItem("nexus-study2");if(raw)S=Object.assign(S,JSON.parse(raw))}catch(e){}
+function save(){try{localStorage.setItem("nexus-study2",JSON.stringify(S))}catch(e){}}
+function ds(d){return new Date(d).toISOString().slice(0,10)}
+var $=function(i){return document.getElementById(i)},tab="today",topic="All",deck=[],di=0,flip=false,qz=[],qi=0,qs=0,qa=null,qdone=true,raf=0,sel=-1;
+var timer={len:25,left:1500,run:false,end:0,h:null};
+function lvl(){return Math.floor(S.xp/100)+1}
+var RANKS=["Initiate","Tensor Cadet","Gradient Runner","Neural Architect","Attention Master","Transformer Sage","AI Legend"];
+function rank(){return RANKS[Math.min(RANKS.length-1,Math.floor((lvl()-1)/2))]}
+var BG=[["First steps","Master your first card",function(){return Object.keys(S.box).some(function(k){return S.box[k]>0})}],["On fire","3-day streak",function(){return S.streak>=3}],["Quiz ace","Score 5 / 5",function(){return S.ace}],["Deep focus","Focus 45 min in a day",function(){return S.fm>=45}],["Topic master","80% mastery in a topic",function(){return TOP.some(function(t,i){return mastery(i)>=.8})}],["Universe builder","Reach level 5",function(){return lvl()>=5}],["Boss slayer","8+ in a boss round",function(){return S.boss>=8}],["AI legend","Reach level 13",function(){return lvl()>=13}]];
+function chk(){BG.forEach(function(b){if(S.bd.indexOf(b[0])<0&&b[2]()){S.bd.push(b[0]);save();toast("Badge unlocked: "+b[0])}})}
+function badges(){return '<div class="card"><b>Achievements · '+S.bd.length+' / '+BG.length+'</b><div class="bg">'+BG.map(function(b){var on=S.bd.indexOf(b[0])>=0;return '<div class="b '+(on?"on":"")+'"><i>'+(on?"★":"🔒")+'</i><span>'+b[0]+'<small>'+b[1]+'</small></span></div>'}).join("")+'</div></div>'}
+var bs=null;
+function startBoss(){bs={t:Date.now()+60000,i:0,s:0,c:0,a:null,q:QUIZ.slice().sort(function(){return Math.random()-.5}),h:setInterval(bt,250)};render()}
+function bt(){if(!bs)return;var l=Math.max(0,Math.ceil((bs.t-Date.now())/1000)),e=$("btm");if(e)e.textContent=l+"s";if(l<=0)endBoss()}
+function bpick(i){if(!bs||bs.a!==null)return;var q=bs.q[bs.i];bs.a=i;if(i===q.a){bs.s++;bs.c++;addXp(10+bs.c*2)}else bs.c=0;render();setTimeout(function(){if(!bs)return;bs.a=null;bs.i++;if(bs.i>=bs.q.length)endBoss();else render()},650)}
+function endBoss(){if(!bs)return;clearInterval(bs.h);var s=bs.s;bs=null;S.boss=Math.max(S.boss||0,s);save();toast("Boss round: "+s+" correct");head();render()}
+function bossView(){var q=bs.q[bs.i];return '<h2>Boss round</h2><p class="sub">Answer fast. Combos add bonus XP. <b id="btm"></b> · score '+bs.s+' · combo ×'+bs.c+'</p><div class="card"><div style="font-size:18px;font-weight:700;line-height:1.4">'+q.q+'</div>'+q.o.map(function(o,i){var cl=bs.a===null?"":(i===q.a?"right":(i===bs.a?"wrong":""));return '<button class="opt '+cl+'" onclick="bpick('+i+')">'+o+'</button>'}).join("")+'</div>'}
+function toast(m){var t=$("toast");t.textContent=m;t.className="toast on";clearTimeout(toast.h);toast.h=setTimeout(function(){t.className="toast"},1900)}
+function mastery(i){var t=TOP[i],cs=CARDS.filter(function(c){return c.t===t}),ids=[];CARDS.forEach(function(c,k){if(c.t===t)ids.push(k)});
+var cm=ids.reduce(function(a,k){return a+(S.box[k]||0)},0)/(ids.length*3),q=S.tq[t],qm=q&&q[1]?q[0]/q[1]:cm;return .6*cm+.4*qm}
+function order(){return TOP.map(function(t,i){return i}).sort(function(a,b){return mastery(a)-mastery(b)})}
+function mkMissions(){var o=order(),w=TOP[o[0]],w2=TOP[o[1]];S.day=ds(Date.now());S.ms=[{k:"cards",t:w,n:4,p:0,xp:30},{k:"quiz",t:w2,n:3,p:0,xp:30},{k:"focus",t:"",n:15,p:0,xp:30}];save()}
+function prog(k,t,n){var did=false;S.ms.forEach(function(m){if(m.k===k&&(!m.t||m.t===t)&&m.p<m.n){m.p=Math.min(m.n,m.p+n);if(m.p>=m.n){did=true;S.xp+=m.xp;toast("Mission complete · +"+m.xp+" XP")}}});save();if(did)head()}
+function streak(){var t=ds(Date.now());if(S.last!==t){S.streak=(S.last===ds(Date.now()-DAY))?S.streak+1:1;S.last=t}}
+function addXp(n){var l=lvl(),zl=zone();n=Math.round(n*(1+.1*zone()));streak();var a0=S.xp*5;S.xp+=n;campChk(a0,S.xp*5);S.hist=S.hist||{};var hk=ds(Date.now());S.hist[hk]=(S.hist[hk]||0)+n;save();head();if(lvl()>l)setTimeout(function(){toast(zone()>zl?"New zone: "+ZN[zone()][0]+"! XP bonus is now +"+zone()*10+"%":"Level up! Your universe grew")},700)}
+function head(){$("xpchip").innerHTML="Lv <b>"+lvl()+"</b> · "+S.xp+" XP · "+S.streak+"🔥";chk()}
+if(S.day!==ds(Date.now())||!S.ms.length)mkMissions();
+function tabs(){var d={today:"M3 11l9-8 9 8M5 10v10h14V10",learn:"M4 5h16v14H4zM12 5v14",quiz:"M9 9a3 3 0 1 1 4 2.8c-.6.3-1 .9-1 1.7M12 17h.01M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0",chat:"M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z",focus:"M12 7v5l3 2M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0",uni:"M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M2 12h20M12 3c3 3 3 15 0 18"};
+var n={today:"Today",learn:"Learn",quiz:"Quiz",chat:"Ask AI",focus:"Focus",uni:"Universe"};
+$("nav").innerHTML=Object.keys(d).map(function(k){return '<button class="'+(tab===k?"on":"")+'" onclick="go(\''+k+'\')"><svg viewBox="0 0 24 24"><path d="'+d[k]+'"/></svg>'+n[k]+'</button>'}).join("")}
+function go(t){var ap=$("app");ap.className="in";setTimeout(function(){ap.className=""},700);if(bs&&t!=="quiz")endBoss();tab=t;if(t==="learn"&&topic==="All")build();tabs();render()}
+function radar(){var cx=130,cy=120,R=88,ps=[],gr="";for(var g=1;g<=3;g++){var q=[];TOP.forEach(function(_,i){var a=-Math.PI/2+i*2*Math.PI/5;q.push((cx+Math.cos(a)*R*g/3)+","+(cy+Math.sin(a)*R*g/3))});gr+='<polygon points="'+q.join(" ")+'" fill="none" stroke="var(--line)"/>'}
+var lb="";TOP.forEach(function(t,i){var a=-Math.PI/2+i*2*Math.PI/5,m=Math.max(.06,mastery(i));ps.push((cx+Math.cos(a)*R*m)+","+(cy+Math.sin(a)*R*m));lb+='<text x="'+(cx+Math.cos(a)*(R+22))+'" y="'+(cy+Math.sin(a)*(R+16)+4)+'" text-anchor="middle" font-size="11" font-weight="700" fill="var(--mut)">'+t+'</text><circle cx="'+(cx+Math.cos(a)*R*m)+'" cy="'+(cy+Math.sin(a)*R*m)+'" r="4" fill="'+COL[i]+'"/>'});
+return '<svg viewBox="0 0 260 240" style="width:100%;max-width:300px;display:block;margin:0 auto">'+gr+'<polygon points="'+ps.join(" ")+'" fill="rgba(77,139,255,.25)" stroke="#4d8bff" stroke-width="2"/>'+lb+'</svg>'}
+function today(){var o=order(),w=TOP[o[0]],pc=Math.round(mastery(o[0])*100);
+var ml=S.ms.map(function(m,i){var d=m.p>=m.n,tx=m.k==="cards"?"Master "+m.n+" "+m.t+" cards":m.k==="quiz"?"Answer "+m.n+" "+m.t+" questions":"Focus for "+m.n+" minutes",go_=m.k==="cards"?"learn":m.k;
+return '<div class="mis '+(d?"done":"")+'"><div class="dot">'+(d?"✓":"")+'</div><div class="tx">'+tx+'<small>'+m.p+" / "+m.n+" · +"+m.xp+' XP</small></div>'+(d?"":'<button onclick="'+(m.k==="cards"?"topic=\\'"+m.t+"\\';build();":"")+"go(\\'"+go_+"\\')\">Go</button>")+'</div>'}).join("");
+return '<h2>Today</h2><p class="sub">Your plan is generated from your own results and adapts every day.</p><div class="coach"><b>AI coach</b> · Rank <b>'+rank()+'</b>. Your weakest area is <b>'+w+'</b> ('+pc+'% mastery), so today’s missions start there. '+(S.streak>1?"You’re on a "+S.streak+"-day streak. Keep it alive.":"Finish one mission to start a streak.")+'</div>'+nba()+'<div class="card"><b>Daily missions</b><div style="margin-top:6px">'+ml+'</div></div><div class="card"><b>Mastery radar</b>'+radar()+'</div>'+levelMap()+weekChart()+badges()+plans()+privacy()+exportCard()}
+function build(){var now=Date.now(),l=CARDS.map(function(c,i){return{c:c,i:i}}).filter(function(x){return topic==="All"||x.c.t===topic});
+l.sort(function(a,b){var da=(S.due[a.i]||0)<=now?0:1,db=(S.due[b.i]||0)<=now?0:1;return da-db||(S.box[a.i]||0)-(S.box[b.i]||0)||Math.random()-.5});deck=l;di=0;flip=false}
+function learn(){if(!deck.length)build();var x=deck[di%deck.length],c=x.c,due=deck.filter(function(y){return (S.due[y.i]||0)<=Date.now()}).length;
+return '<h2>Learn</h2><p class="sub">Spaced repetition: cards you know return later, cards you miss return first. '+due+' due now.</p><div class="tags">'+["All"].concat(TOP).map(function(t){return '<button class="tag '+(t===topic?"on":"")+'" onclick="topic=\''+t+'\';build();render()">'+t+'</button>'}).join("")+'</div><div class="prog"><i style="width:'+((di%deck.length)/deck.length*100)+'%"></i></div><div class="flash" onclick="flip=!flip;render()"><div class="topic">'+c.t+' · level '+(S.box[x.i]||0)+'/3</div>'+(flip?'<div class="a">'+c.a+'</div>':'<div class="q">'+c.q+'</div><div class="hint">Tap to flip</div>')+'</div>'+(flip?'<div class="row"><button class="btn bad" onclick="rate(0)">Again</button><button class="btn ok" onclick="rate(1)">Got it · +5 XP</button></div>':'<div class="row"><button class="btn ghost" onclick="flip=true;render()">Show answer</button></div>')+addForm()}
+function rate(g){var x=deck[di%deck.length],i=x.i,b=S.box[i]||0,iv=[0,1,3,7];if(g){b=Math.min(3,b+1);S.box[i]=b;S.due[i]=Date.now()+iv[b]*DAY;addXp(5);prog("cards",x.c.t,1)}else{S.box[i]=0;S.due[i]=Date.now();save()}di++;flip=false;render()}
+function startQ(){var o=order(),rank={};o.forEach(function(k,r){rank[TOP[k]]=r});qz=QUIZ.slice().sort(function(a,b){return rank[a.t]-rank[b.t]+(Math.random()-.5)*3}).slice(0,5);qi=0;qs=0;qa=null;qdone=false;render()}
+function quiz(){if(bs)return bossView();if(qdone)return '<h2>Quiz</h2><p class="sub">'+(qs?"Last score: "+qs+" / "+qz.length+". ":"")+'Questions are chosen from your weakest topics first. +10 XP per correct answer.</p><div class="row"><button class="btn" onclick="startQ()">Adaptive quiz</button><button class="btn bad" onclick="startBoss()">Boss round · 60s</button></div>'+(SM?'<div class="card" style="margin-top:12px"><b>AI quiz generator</b><p class="sub" style="margin:4px 0 10px">Type any topic, then choose a difficulty and length.</p><div class="row" style="margin:0 0 10px"><select id="gd" style="flex:1;border:1px solid var(--line);border-radius:12px;padding:10px;background:var(--bg);color:var(--ink);font-size:14px"><option>Beginner</option><option>Intermediate</option><option selected>Expert</option></select><select id="gn" style="flex:1;border:1px solid var(--line);border-radius:12px;padding:10px;background:var(--bg);color:var(--ink);font-size:14px"><option value="5">5 questions</option><option value="10">10 questions</option><option value="20">20 questions</option><option value="50">50 questions</option></select></div><div class="row" style="margin:0"><input id="gt" placeholder="e.g. CNNs, reinforcement learning" style="flex:1;min-width:0;border:1px solid var(--line);border-radius:14px;padding:12px;background:var(--bg);color:var(--ink);font-size:15px"><button class="btn" style="flex:none;padding:12px 16px" onclick="genQ()">Generate</button></div></div>':"");
+var q=qz[qi];return '<h2>Quiz</h2><p class="sub">'+q.t+' · question '+(qi+1)+' of '+qz.length+'</p><div class="prog"><i style="width:'+(qi/qz.length*100)+'%"></i></div><div class="card"><div style="font-size:18px;font-weight:700;line-height:1.4">'+q.q+'</div>'+q.o.map(function(o,i){var cl=qa===null?"":(i===q.a?"right":(i===qa?"wrong":""));return '<button class="opt '+cl+'" '+(qa===null?'onclick="pick('+i+')"':"")+'>'+o+'</button>'}).join("")+'</div>'+(qa!==null?'<div class="row">'+(qa!==q.a?'<button class="btn ghost" onclick="explain()">Ask AI why</button>':"")+'<button class="btn" onclick="nextQ()">'+(qi===qz.length-1?"See result":"Next")+'</button></div>':"")}
+function pick(i){var q=qz[qi],r=S.tq[q.t]||[0,0];r[1]++;if(i===q.a){qs++;r[0]++;addXp(10)}S.tq[q.t]=r;save();qa=i;prog("quiz",q.t,1);render()}
+function nextQ(){qa=null;if(qi===qz.length-1){qdone=true;if(qs===qz.length){S.ace=1;save();head()}toast("Quiz done: "+qs+" / "+qz.length)}else qi++;render()}
+function fmt(s){var m=Math.floor(s/60),r=s%60;return (m<10?"0":"")+m+":"+(r<10?"0":"")+r}
+function focus(){var C=2*Math.PI*100,p=1-timer.left/(timer.len*60);return '<h2>Focus</h2><p class="sub">Finish a session to earn XP. Today: '+S.fm+' min focused.</p><div class="tags">'+[15,25,45].map(function(m){return '<button class="tag '+(timer.len===m?"on":"")+'" onclick="setLen('+m+')">'+m+' min</button>'}).join("")+'</div><div class="timer"><svg viewBox="0 0 230 230"><circle cx="115" cy="115" r="100" fill="none" stroke="var(--line)" stroke-width="10"/><circle id="ring" cx="115" cy="115" r="100" fill="none" stroke="url(#g)" stroke-width="10" stroke-linecap="round" stroke-dasharray="'+C+'" stroke-dashoffset="'+(C*(1-p))+'"/><defs><linearGradient id="g"><stop offset="0" stop-color="#4d8bff"/><stop offset="1" stop-color="#8b5cff"/></linearGradient></defs></svg><div class="t"><b id="tt">'+fmt(timer.left)+'</b><span>'+(timer.run?"Stay with it":"Ready")+'</span></div></div><div class="row"><button class="btn" onclick="toggle()">'+(timer.run?"Pause":"Start")+'</button><button class="btn ghost" onclick="resetT()">Reset</button></div>'}
+function setLen(m){if(timer.run)return;timer.len=m;timer.left=m*60;render()}
+function tick(){timer.left=Math.max(0,Math.round((timer.end-Date.now())/1000));var t=$("tt");if(t)t.textContent=fmt(timer.left);var r=$("ring");if(r)r.setAttribute("stroke-dashoffset",2*Math.PI*100*(timer.left/(timer.len*60)));
+if(timer.left<=0){clearInterval(timer.h);timer.run=false;S.fm+=timer.len;addXp(Math.round(timer.len*.8));prog("focus","",timer.len);timer.left=timer.len*60;toast("Session complete");if(tab==="focus")render()}}
+function toggle(){if(timer.run){clearInterval(timer.h);timer.run=false}else{timer.end=Date.now()+timer.left*1000;timer.run=true;timer.h=setInterval(tick,500)}render()}
+function resetT(){clearInterval(timer.h);timer.run=false;timer.left=timer.len*60;render()}
+var yaw=.6,pit=.45,t0=0,nodes=[],drag=null,moved=0;
+function uni(){wm="un";var sw='<div class="tags"><button class="tag '+(wm==="ev"?"on":"")+'" onclick="wm=\'ev\';render()">Everest 3D</button><button class="tag '+(wm==="un"?"on":"")+'" onclick="wm=\'un\';render()">Universe</button></div>';var body=wm==="ev"?'<h2>Everest world</h2><p class="sub">Drag to rotate. Tap a camp to inspect it. Your climber is at '+Math.min(8849,S.xp*5).toLocaleString()+' m.</p><canvas id="cv3" style="width:100%;height:380px;border-radius:18px;display:block;touch-action:none;background:#05070f"></canvas><div class="card" id="info" style="margin-top:12px"></div>':'<h2>Your universe</h2><p class="sub">Drag to rotate. Tap a structure to see what you have built.</p><canvas id="cv"></canvas><div class="card" id="info" style="margin-top:12px"></div>';return body+'<div class="row"><button class="btn ghost" onclick="if(confirm(\'Reset all progress?\')){S={xp:0,box:{},due:{},tq:{},streak:0,last:\'\',day:\'\',ms:[],fm:0,bd:[],boss:0,ace:0};mkMissions();head();deck=[];render()}">Reset progress</button></div><div class="row"><button class="btn ghost" onclick="bk()">Copy backup</button><button class="btn ghost" onclick="rs()">Restore backup</button></div>'}
+function info(){var e=$("info");if(!e)return;if(wm==="ev"){evInfo();return}if(sel<0){e.innerHTML="<b>Level "+lvl()+" · "+rank()+"</b><div class='prog' style='margin-top:8px'><i style='width:"+(S.xp%100)+"%'></i></div><span style='color:var(--mut);font-size:13px'>"+(100-S.xp%100)+" XP to the next level. Each topic orbits as its own structure.</span>";return}
+var t=TOP[sel],m=Math.round(mastery(sel)*100),n=0,tot=0;CARDS.forEach(function(c,k){if(c.t===t){tot++;if((S.box[k]||0)>=3)n++}});var q=S.tq[t]||[0,0];
+e.innerHTML="<b style='color:"+COL[sel]+"'>"+STR[sel]+"</b><div style='color:var(--mut);font-size:13px;margin:4px 0 8px'>"+t+" · "+(m<10?"dormant, study to wake it":m<50?"growing":"thriving")+"</div><div class='prog'><i style='width:"+m+"%'></i></div><span style='font-size:13px'>"+m+"% mastery · "+n+"/"+tot+" cards mastered · quiz "+q[0]+"/"+q[1]+"</span>"}
+function draw(ts){var cv=$("cv");if(!cv||tab!=="uni"){raf=0;return}var dp=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;if(cv.width!==w*dp){cv.width=w*dp;cv.height=h*dp}var g=cv.getContext("2d");g.setTransform(dp,0,0,dp,0,0);g.clearRect(0,0,w,h);
+var t=ts/1000;if(!drag)yaw+=.003;var cy_=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pit),sp=Math.sin(pit),F=420,sc=Math.min(w,h*1.3)/420;
+function P(x,y,z){var X=x*cy_+z*sy,Z=-x*sy+z*cy_,Y=y*cp-Z*sp,Z2=y*sp+Z*cp,k=F/(F+Z2*sc*1.0);return[w/2+X*sc*k,h/2+Y*sc*k,k,Z2]}
+for(var s=0;s<90;s++){var a=s*2.399,b=Math.acos(1-2*((s*.618)%1)),r=900,p=P(r*Math.sin(b)*Math.cos(a),r*Math.cos(b),r*Math.sin(b)*Math.sin(a));g.fillStyle="rgba(255,255,255,"+(.25+.5*((s*7)%5)/5)+")";g.fillRect(p[0],p[1],1.4,1.4)}
+var L=lvl(),pr=26+Math.min(L,12)*3.2,items=[];
+for(var i=0;i<5;i++){var R=70+i*28,ti=(i-2)*.22,m=mastery(i),ph=i*1.26+t*(.35-i*.04),x=Math.cos(ph)*R,z=Math.sin(ph)*R,y=z*Math.sin(ti);z=z*Math.cos(ti);
+g.strokeStyle="rgba(120,150,255,.22)";g.lineWidth=1;g.beginPath();for(var k=0;k<=64;k++){var q=k/64*6.2832,pp=P(Math.cos(q)*R,Math.sin(q)*R*Math.sin(ti),Math.sin(q)*R*Math.cos(ti));k?g.lineTo(pp[0],pp[1]):g.moveTo(pp[0],pp[1])}g.stroke();
+var p=P(x,y,z);items.push({d:p[3],i:i,p:p,r:(5+m*13)*p[2]*sc*1.15,m:m})}
+items.push({d:0,pl:1});items.sort(function(a,b){return b.d-a.d});nodes=[];
+items.forEach(function(o){if(o.pl){var c=P(0,0,0),r=pr*sc*c[2],gr=g.createRadialGradient(c[0]-r*.35,c[1]-r*.35,r*.1,c[0],c[1],r);gr.addColorStop(0,"#9cc0ff");gr.addColorStop(.55,"#4a5fe0");gr.addColorStop(1,"#150f48");g.shadowColor="#4d8bff";g.shadowBlur=30;g.fillStyle=gr;g.beginPath();g.arc(c[0],c[1],r,0,6.2832);g.fill();g.shadowBlur=0;
+if(L>=3){g.strokeStyle="rgba(150,180,255,.7)";g.lineWidth=2;g.beginPath();for(var k=0;k<=64;k++){var q=k/64*6.2832,pp=P(Math.cos(q)*pr*1.7,Math.sin(q)*pr*1.7*.3,Math.sin(q)*pr*1.7*.95);k?g.lineTo(pp[0],pp[1]):g.moveTo(pp[0],pp[1])}g.stroke()}return}
+var on=o.m>=.1;g.globalAlpha=on?1:.45;g.shadowColor=COL[o.i];g.shadowBlur=on?18:0;g.fillStyle=COL[o.i];g.beginPath();g.arc(o.p[0],o.p[1],Math.max(4,o.r),0,6.2832);g.fill();g.shadowBlur=0;
+if(sel===o.i){g.strokeStyle="#fff";g.lineWidth=1.5;g.beginPath();g.arc(o.p[0],o.p[1],Math.max(4,o.r)+6,0,6.2832);g.stroke()}
+g.globalAlpha=.9;g.fillStyle="#cfd8ff";g.font="600 10px sans-serif";g.textAlign="center";g.fillText(TOP[o.i],o.p[0],o.p[1]+Math.max(4,o.r)+13);g.globalAlpha=1;nodes.push({i:o.i,x:o.p[0],y:o.p[1],r:Math.max(14,o.r+8)})});g.fillStyle="rgba(190,205,255,.55)";g.font="600 10px sans-serif";g.textAlign="right";g.fillText("The Mt. Everest AI · by OLI SANTOSH",w-10,h-10);
+raf=requestAnimationFrame(draw)}
+function bind(){var cv=$("cv");cv.onpointerdown=function(e){drag={x:e.clientX,y:e.clientY};moved=0;cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=function(e){if(!drag)return;var dx=e.clientX-drag.x,dy=e.clientY-drag.y;moved+=Math.abs(dx)+Math.abs(dy);yaw+=dx*.008;pit=Math.max(-.2,Math.min(1.2,pit+dy*.006));drag.x=e.clientX;drag.y=e.clientY};
+cv.onpointerup=function(e){if(moved<6){var r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,hit=-1,best=1e9;nodes.forEach(function(n){var d=Math.hypot(n.x-x,n.y-y);if(d<n.r&&d<best){best=d;hit=n.i}});sel=hit;info()}drag=null}}
+function render(){var f={today:today,learn:learn,quiz:quiz,chat:chat,focus:focus,uni:uni};$("app").innerHTML=f[tab]();if(tab==="uni"){if(wm==="ev"){ev3d();info()}else{bind();info();if(!raf)raf=requestAnimationFrame(draw)}}if(tab==="chat")paintChat()}
+var CH=[],busy=false,SM=null,CHIPS=["Explain backpropagation simply","Quiz me on my weakest topic","Why does overfitting happen?","Make a 3-day study plan"];
+try{if(window.claude&&claude.use)claude.use("sample").then(function(s){SM=s;if(tab==="chat")render()}).catch(function(){})}catch(e){}
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function ctx(){var o=order();return "Student level "+lvl()+" ("+rank()+"). Weakest topic: "+TOP[o[0]]+" ("+Math.round(mastery(o[0])*100)+"% mastery). Strongest: "+TOP[o[4]]+"."}
+function chat(){return '<h2>Ask AI</h2><p class="sub">'+(SM?"Your AI tutor knows your weak topics. Ask anything about machine learning, deep learning, NLP or maths.":"Offline tutor mode: answers come from the built-in notes. Open this page in Claude for the full AI tutor.")+'</p><div class="tags">'+CHIPS.map(function(c,i){return '<button class="tag" onclick="send(CHIPS['+i+'])">'+c+'</button>'}).join("")+'</div><div id="msgs"></div><div class="row"><input id="qin" placeholder="Ask a question…" onkeydown="if(event.key===\'Enter\')send()" style="flex:1;min-width:0;border:1px solid var(--line);border-radius:14px;padding:13px;background:var(--card);color:var(--ink);font-size:15px">'+(SR?'<button class="btn ghost" style="flex:none;padding:13px 14px" onclick="mic()">🎤</button>':"")+'<button class="btn" style="flex:none;padding:13px 18px" onclick="send()">Send</button></div>'}
+function paintChat(){var m=$("msgs");if(!m)return;m.innerHTML=CH.length?CH.map(function(x){return '<div class="msg '+x.r+'">'+(esc(x.c).replace(/\n/g,"<br>")||"Thinking…")+'</div>'}).join(""):'<div class="msg a">Hi! I’m your study tutor. Ask me anything or tap a suggestion above.</div>';window.scrollTo(0,document.body.scrollHeight)}
+function localAnswer(q){var l=q.toLowerCase();if(/quiz|test me/.test(l)){var w=TOP[order()[0]],qq=QUIZ.filter(function(x){return x.t===w})[0]||QUIZ[0];return "Quick question on "+w+": "+qq.q+"\n"+qq.o.map(function(o,i){return ""+"ABCD"[i]+") "+o}).join("\n")+"\nAnswer: "+"ABCD"[qq.a]}
+var ws=l.split(/\W+/).filter(function(x){return x.length>3}),best=null,bs_=0;CARDS.forEach(function(c){var h=(c.q+" "+c.a+" "+c.t).toLowerCase(),n=0;ws.forEach(function(w){if(h.indexOf(w)>=0)n++});if(n>bs_){bs_=n;best=c}});
+return best?"From your notes ("+best.t+"): "+best.q+" "+best.a:"I don’t have notes on that yet. Try asking about overfitting, backpropagation, attention, embeddings, precision and recall, dropout or gradients."}
+function send(t){var i=$("qin"),q=(t||(i&&i.value)||"").trim();if(!q||busy)return;if(SM&&!aiOk())return;if(i)i.value="";CH.push({r:"u",c:q});var a={r:"a",c:""};CH.push(a);paintChat();busy=true;
+function done(){busy=false;addXp(3);paintChat()}
+if(SM){var h=CH.slice(0,-1).slice(-8).map(function(x){return{role:x.r==="u"?"user":"assistant",content:x.c}});while(h.length&&h[0].role!=="user")h.shift();
+h[h.length-1].content="You are a friendly, concise tutor for university students studying AI and machine learning. Explain clearly with a short example, plain text only, under 150 words unless asked. "+ctx()+"\n\nStudent: "+q;
+SM(h,{cache:false,onText:function(o){a.c=o.text;paintChat()}}).then(function(r){a.c=r.text;done()}).catch(function(){a.c=localAnswer(q)+"\n\n(The AI tutor is unavailable, so this is from the built-in notes.)";done()})}
+else{a.c=localAnswer(q);done()}}
+function explain(){var q=qz[qi];tab="chat";tabs();render();send("Explain why the answer to '"+q.q+"' is '"+q.o[q.a]+"' and not '"+q.o[qa]+"'.")}
+var SR=window.SpeechRecognition||window.webkitSpeechRecognition,gen=false;
+function mic(){try{var r=new SR();r.lang="en-US";r.onresult=function(e){var i=$("qin");if(i)i.value=e.results[0][0].transcript;send()};r.onerror=function(){toast("Microphone not available here")};toast("Listening…");r.start()}catch(e){toast("Microphone not available here")}}
+function genQ(){var N=+($("gn")||{}).value||5,D=($("gd")||{}).value||"Expert",i=$("gt"),t=(i&&i.value||"").trim();if(!t||!SM||gen)return;if(N>CAP[S.plan||0]){toast("Your plan allows up to "+CAP[S.plan||0]+" questions. Try a higher plan.");return}if(!aiOk())return;gen=true;toast("Generating your quiz…");
+SM.json("Write exactly "+N+" multiple-choice questions at "+D+" difficulty (Expert means graduate-level, reasoning heavy) for a university AI student on the topic: "+t+". Return ONLY a JSON array of "+N+" objects shaped {\"q\":string,\"o\":[4 strings],\"a\":index 0-3 of the correct option}. Vary the correct index. Keep questions clear and factual.").then(function(arr){var z=(arr||[]).filter(function(x){return x&&x.q&&x.o&&x.o.length===4&&x.a>=0&&x.a<4});if(z.length<N)throw 0;qz=z.slice(0,N).map(function(x){return{t:"AI quiz",q:x.q,o:x.o,a:x.a}});qi=0;qs=0;qa=null;qdone=false;gen=false;render()}).catch(function(){gen=false;toast("Could not generate a quiz. Try another topic.")})}
+function climb(){var alt=Math.min(8849,Math.round(S.xp*5)),cp=[["Base Camp",5364],["Camp 2",6400],["Camp 3",7200],["Camp 4",7950],["Summit",8849]],nx=cp.filter(function(c){return c[1]>alt})[0];
+return '<div class="card"><b>🏔️ Everest climb</b><div class="big" style="margin:6px 0">'+alt.toLocaleString()+' m</div><div class="prog"><i style="width:'+(alt/8849*100)+'%"></i></div><span style="font-size:13px;color:var(--mut)">'+(nx?nx[0]+" is "+(nx[1]-alt).toLocaleString()+" m away. Every XP climbs 5 m.":"You reached the summit of Mt. Everest!")+'</span></div>'}
+function weekChart(){var H=S.hist||{},ds7=[],mx=20,tot=0;for(var i=6;i>=0;i--){var d=ds(Date.now()-i*DAY),v=H[d]||0;ds7.push([d,v]);mx=Math.max(mx,v);tot+=v}
+var b=ds7.map(function(x,i){var h=Math.round(x[1]/mx*66);return '<rect x="'+(14+i*38)+'" y="'+(76-h)+'" width="26" height="'+Math.max(h,3)+'" rx="6" fill="url(#wg)"/><text x="'+(27+i*38)+'" y="94" text-anchor="middle" font-size="10" fill="var(--mut)">'+"SMTWTFS"[new Date(x[0]).getUTCDay()]+'</text>'}).join("");
+return '<div class="card"><b>Last 7 days · '+tot+' XP</b><svg viewBox="0 0 280 100" style="width:100%;margin-top:8px"><defs><linearGradient id="wg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b5cff"/><stop offset="1" stop-color="#4d8bff"/></linearGradient></defs>'+b+'</svg></div>'}
+var ZN=[["Base Camp","⛺",1],["Khumbu Icefall","🧊",5],["Camp 2","🏕️",9],["Lhotse Face","🧗",13],["Death Zone","☠️",17],["Summit","🏔️",21]];
+function zone(){var z=0;ZN.forEach(function(x,i){if(lvl()>=x[2])z=i});return z}
+function levelMap(){var z=zone(),nx=ZN[z+1];return '<div class="card"><b>Skill tiers</b><p class="sub" style="margin:4px 0 8px">Grow through 6 skill tiers. Each tier adds +10% XP on everything you do.'+(nx?" Next zone at level "+nx[2]+".":" You are in the final zone.")+'</p>'+ZN.map(function(x,i){var hi=i<ZN.length-1?ZN[i+1][2]-1:"30+";return '<div class="zn '+(i===z?"cur":i<z?"done":"")+'"><i>'+x[1]+'</i><span>'+x[0]+'<small>Levels '+x[2]+"–"+hi+'</small></span><em>'+(i<z?"✓ cleared":"+"+i*10+"% XP")+'</em></div>'}).join("")+'</div>'}
+var wm="ev",er=0,E=null,CAMPS=[["Base Camp",5364],["Camp 1",6065],["Camp 2",6400],["Camp 3",7200],["Camp 4",7950],["Summit",8849]];
+(S.my||[]).forEach(function(c){CARDS.push(c)});
+function campChk(a,b){return;CAMPS.forEach(function(c){if(a<c[1]&&b>=c[1])setTimeout(function(){toast("Camp unlocked: "+c[0]+" at "+c[1].toLocaleString()+" m")},1200)})}
+function nba(){var now=Date.now(),due=CARDS.filter(function(c,i){return (S.box[i]||0)>0&&(S.due[i]||0)<=now}).length,o=order(),w=TOP[o[0]],a,b;if(due){a="Review "+due+" card"+(due>1?"s":"")+" due today";b="learn"}else if(mastery(o[0])<.6){a="Take an adaptive quiz on "+w+" ("+Math.round(mastery(o[0])*100)+"% mastery)";b="quiz"}else{a="Ask the AI tutor to stretch you on "+TOP[o[1]];b="chat"}
+return '<div class="coach" style="display:flex;align-items:center;gap:12px"><div style="flex:1"><b>Recommended next</b><br>'+a+'</div><button class="btn" style="flex:none;padding:10px 16px;font-size:13px" onclick="go(\''+b+'\')">Start</button></div>'}
+function addForm(){if((S.plan||0)<1)return '<div class="card" style="margin-top:12px"><b>Add your own cards · Pro</b><p class="sub" style="margin:4px 0 10px">Creating custom flashcards is a Pro feature. During the free launch preview you can try Pro without paying.</p><button class="btn" onclick="setPlan(1)">Try Pro</button></div>';return '<div class="card" style="margin-top:12px"><b>Add your own card</b><p class="sub" style="margin:4px 0 8px">Saved to '+(topic==="All"?"ML":topic)+' and scheduled like the others.</p><input id="nq" placeholder="Question" style="width:100%;margin-bottom:8px;border:1px solid var(--line);border-radius:12px;padding:11px;background:var(--bg);color:var(--ink);font-size:15px"><input id="na" placeholder="Answer" style="width:100%;margin-bottom:8px;border:1px solid var(--line);border-radius:12px;padding:11px;background:var(--bg);color:var(--ink);font-size:15px"><button class="btn" onclick="addCard()">Add card</button></div>'}
+function addCard(){var q=($("nq").value||"").trim(),a=($("na").value||"").trim();if(!q||!a)return;var t=topic==="All"?"ML":topic,c={t:t,q:q,a:a};S.my=S.my||[];S.my.push(c);CARDS.push(c);save();build();render();toast("Card added to "+t)}
+function bk(){try{navigator.clipboard.writeText(JSON.stringify(S)).then(function(){toast("Backup copied. Paste it somewhere safe.")}).catch(function(){toast("Copy is blocked on this device")})}catch(e){toast("Copy is blocked on this device")}}
+function rs(){var t=prompt("Paste your backup");if(!t)return;try{var o=JSON.parse(t);if(typeof o.xp!=="number")throw 0;S=Object.assign(S,o);save();head();render();toast("Backup restored")}catch(e){toast("That backup is not valid")}}
+function Hh(x,z){var d=function(px,pz,h,s){return h*Math.exp(-((x-px)*(x-px)+(z-pz)*(z-pz))/s)};return d(0,0,13,70)+d(-8,6,7,30)+d(9,-5,6,26)+d(3,10,4,22)+.5*Math.sin(x*1.3)*Math.cos(z*1.1)+.35*Math.sin(x*3.1+z*2.3)}
+function pth(f){var th=.6+f*5.4,r=15*(1-f*.9),x=Math.cos(th)*r,z=Math.sin(th)*r;return new THREE.Vector3(x,Hh(x,z)+.4,z)}
+function evInfo(){var e=$("info");if(!e)return;var alt=Math.min(8849,S.xp*5);if(E&&E.sel>=0){var c=CAMPS[E.sel],on=alt>=c[1];e.innerHTML="<b style='color:"+(on?"#ffc15e":"var(--mut)")+"'>"+c[0]+"</b><div style='color:var(--mut);font-size:13px;margin-top:4px'>"+c[1].toLocaleString()+" m · "+(on?"Unlocked":"Locked: "+Math.ceil((c[1]-alt)/5)+" XP to go")+"</div>";return}
+var nx=CAMPS.filter(function(c){return c[1]>alt})[0];e.innerHTML="<b>"+alt.toLocaleString()+" m</b><div style='color:var(--mut);font-size:13px;margin-top:4px'>"+(nx?"Next: "+nx[0]+" in "+(nx[1]-alt).toLocaleString()+" m. Tap a camp to inspect it.":"You reached the summit!")+"</div>"}
+function ev3d(){cancelAnimationFrame(er);var cv=$("cv3"),alt=Math.min(8849,S.xp*5);if(!cv)return;
+if(!window.THREE){cv.outerHTML='<div class="card">3D is not available on this device. Your climber is at '+alt.toLocaleString()+' m.</div>';return}
+try{var R=new THREE.WebGLRenderer({canvas:cv,antialias:true}),W=cv.clientWidth,H=cv.clientHeight;R.setPixelRatio(Math.min(2,window.devicePixelRatio||1));R.setSize(W,H,false);
+var sc=new THREE.Scene();sc.background=new THREE.Color(0x05070f);sc.fog=new THREE.Fog(0x05070f,30,75);var cam=new THREE.PerspectiveCamera(50,W/H,.1,200);
+sc.add(new THREE.AmbientLight(0x8899ff,.6));var dl=new THREE.DirectionalLight(0xffffff,1);dl.position.set(-10,20,8);sc.add(dl);
+var g=new THREE.PlaneGeometry(44,44,70,70);g.rotateX(-Math.PI/2);var p=g.attributes.position,cs=[];for(var i=0;i<p.count;i++){var y=Hh(p.getX(i),p.getZ(i));p.setY(i,y);var c=y>9?[.95,.97,1]:y>5.5?[.7,.72,.8]:y>2.5?[.4,.38,.42]:[.18,.32,.24];cs.push(c[0],c[1],c[2])}
+g.setAttribute("color",new THREE.Float32BufferAttribute(cs,3));g.computeVertexNormals();sc.add(new THREE.Mesh(g,new THREE.MeshStandardMaterial({vertexColors:true,flatShading:true,roughness:1})));
+var af=alt/8849,pts=[];for(var k=0;k<=80;k++)pts.push(pth(k/80));sc.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0x4d8bff})));
+var ms=[];CAMPS.forEach(function(c,i){var on=alt>=c[1],m=new THREE.Mesh(new THREE.SphereGeometry(.45,16,16),new THREE.MeshStandardMaterial({color:on?0xffc15e:0x666a80,emissive:on?0xffa000:0,emissiveIntensity:.8}));m.position.copy(pth(c[1]/8849));m.position.y+=.6;m.userData.i=i;sc.add(m);ms.push(m)});
+var cl=new THREE.Mesh(new THREE.SphereGeometry(.38,16,16),new THREE.MeshBasicMaterial({color:0x5ac8ff})),base=pth(af);cl.position.copy(base);cl.position.y+=1.3;sc.add(cl);var pl=new THREE.PointLight(0x5ac8ff,1.4,9);pl.position.copy(cl.position);sc.add(pl);
+E={sel:-1,yaw:.8,pit:.5,d:32,dr:null,mv:0};var red=window.matchMedia&&matchMedia("(prefers-reduced-motion: reduce)").matches,rc=new THREE.Raycaster(),v=new THREE.Vector2();
+cv.onpointerdown=function(e){E.dr={x:e.clientX,y:e.clientY};E.mv=0;cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=function(e){if(!E.dr)return;var dx=e.clientX-E.dr.x,dy=e.clientY-E.dr.y;E.mv+=Math.abs(dx)+Math.abs(dy);E.yaw-=dx*.008;E.pit=Math.max(.1,Math.min(1.3,E.pit+dy*.005));E.dr.x=e.clientX;E.dr.y=e.clientY};
+cv.onpointerup=function(e){if(E.mv<6){var r=cv.getBoundingClientRect();v.set((e.clientX-r.left)/r.width*2-1,-((e.clientY-r.top)/r.height)*2+1);rc.setFromCamera(v,cam);var h=rc.intersectObjects(ms)[0];E.sel=h?h.object.userData.i:-1;evInfo()}E.dr=null};
+var t0=0;(function loop(){if(!$("cv3")||tab!=="uni"||wm!=="ev"){R.dispose();return}t0+=.03;if(!E.dr&&!red)E.yaw+=.004;
+cam.position.set(Math.sin(E.yaw)*Math.cos(E.pit)*E.d,Math.sin(E.pit)*E.d+4,Math.cos(E.yaw)*Math.cos(E.pit)*E.d);cam.lookAt(0,5,0);cl.position.y=base.y+1.3+(red?0:Math.sin(t0)*.2);
+ms.forEach(function(m,i){m.scale.setScalar(E.sel===i?1.6:1)});R.render(sc,cam);er=requestAnimationFrame(loop)})()}
+catch(e){cv.outerHTML='<div class="card">3D could not start on this device. Your climber is at '+alt.toLocaleString()+' m.</div>'}}
+var pb="m";
+function plans(){var P=[["Free Explorer",0,0,"Core learning, daily missions, basic AI tutor"],["Pro",1.99,19.99,"More AI tutor messages, 10-question AI quizzes"],["Ultra",2.99,29.99,"20-question AI exams, deeper analytics"],["MAX",4.99,49.99,"Highest limits, expert exams, priority features"]];
+return '<div class="card"><b>Plans (preview)</b><p class="sub" style="margin:4px 0 10px">Payments are not connected yet, so nothing can be bought or unlocked. Everything stays free for now. Benefits below are planned.</p><div class="tags"><button class="tag '+(pb==="m"?"on":"")+'" onclick="pb=\'m\';render()">Monthly</button><button class="tag '+(pb==="y"?"on":"")+'" onclick="pb=\'y\';render()">Yearly</button></div>'+P.map(function(p,i){var pr=p[1]?"$"+(pb==="m"?p[1]+"/mo":p[2]+"/yr"):"$0";return '<div class="zn '+(i?"":"cur")+'" style="opacity:1"><span>'+p[0]+'<small>'+p[3]+'</small></span><em style="color:var(--ink)">'+pr+'</em></div>'+(i?'<button class="btn ghost" disabled style="width:100%;margin:6px 0 4px;padding:9px;font-size:13px;opacity:.6">Coming soon</button>':"")}).join("")+'</div>'}
+ZN=[["Beginner","🌱",1],["Practitioner","⚙️",5],["Engineer","🧠",9],["Specialist","🔬",13],["Researcher","🧪",17],["Expert","🏆",21]];wm="un";
+var pm=0,CAP=[5,10,20,50],LIM=[10,40,120,9999];
+function aiOk(){var d=ds(Date.now());S.au=(S.au&&S.au.d===d)?S.au:{d:d,n:0};if(S.au.n>=LIM[S.plan||0]){toast("Daily AI limit reached for your plan. Try a higher plan.");return false}S.au.n++;save();return true}
+function setPlan(i){S.plan=i;save();render();toast("Plan: "+["Free Explorer","Pro","Ultra","MAX"][i]+" (free launch preview)")}
+function plans(){var cur=S.plan||0,u=(S.au&&S.au.d===ds(Date.now()))?S.au.n:0,P=[["Free Explorer",0,0,"5-question AI quizzes · 10 AI tutor messages a day"],["Pro",1.99,19.99,"10-question quizzes · 40 messages a day"],["Ultra",2.99,29.99,"20-question quizzes · 120 messages a day"],["MAX",4.99,49.99,"Up to 50-question exams · unlimited messages"]];
+return '<div class="card"><b>Plans</b><p class="sub" style="margin:4px 0 10px">Launch preview: every plan is free right now and no payment is taken. Pick one to try its limits. Paid billing needs a secure backend and comes later.</p><div class="tags"><button class="tag '+(pb==="m"?"on":"")+'" onclick="pb=\'m\';render()">Monthly</button><button class="tag '+(pb==="y"?"on":"")+'" onclick="pb=\'y\';render()">Yearly</button></div>'+P.map(function(p,i){var pr=p[1]?"$"+(pb==="m"?p[1]+"/mo":p[2]+"/yr"):"$0";return '<div class="zn '+(i===cur?"cur":"")+'" style="opacity:1"><span>'+p[0]+'<small>'+p[3]+'</small></span><em style="color:var(--ink)">'+pr+'</em></div>'+(i===cur?'<button class="btn ghost" disabled style="width:100%;margin:6px 0 6px;padding:9px;font-size:13px">Current plan</button>':'<button class="btn ghost" style="width:100%;margin:6px 0 6px;padding:9px;font-size:13px" onclick="setPlan('+i+')">Try '+p[0]+'</button>')}).join("")+'<b style="display:block;margin-top:8px">Payment method</b><div class="tags" style="margin-top:8px"><button class="tag '+(pm===0?"on":"")+'" onclick="pm=0;render()">Credit card</button><button class="tag '+(pm===1?"on":"")+'" onclick="pm=1;render()">Debit card</button></div><button class="btn ghost" disabled style="width:100%;padding:11px">Pay by '+(pm?"debit":"credit")+' card: checkout not connected yet</button><p class="sub" style="margin:8px 0 12px">Card details will be entered only on a secure checkout page from the payment provider (Stripe), never typed into this app. Until that is set up, no payment can be taken.</p><p class="sub" style="margin:0">AI messages today: '+u+' / '+(LIM[cur]>9000?"unlimited":LIM[cur])+'</p></div>'}
+function sec(){if(!(window.crypto&&crypto.subtle)){toast("Security features are not available in this browser");return false}return true}
+function sha(s){return crypto.subtle.digest("SHA-256",new TextEncoder().encode(s)).then(function(b){return Array.from(new Uint8Array(b)).map(function(x){return ("0"+x.toString(16)).slice(-2)}).join("")})}
+function rnd(){return Array.from(crypto.getRandomValues(new Uint8Array(8))).join("")}
+function setPin(){if(!sec())return;var p=prompt("Choose a PIN (at least 4 digits)");if(!p||p.length<4)return;var s=rnd();sha(s+p).then(function(h){S.pin={s:s,h:h};save();toast("PIN set");render()})}
+function rmPin(){if(!sec())return;var p=prompt("Enter your PIN to remove it");if(p===null)return;sha(S.pin.s+p).then(function(h){if(h===S.pin.h){delete S.pin;save();render();toast("PIN removed")}else toast("Wrong PIN")})}
+function lock(){var d=document.createElement("div");d.id="lk";d.style.cssText="position:fixed;inset:0;z-index:99;background:var(--bg);display:grid;place-items:center;padding:24px";d.innerHTML='<div style="width:100%;max-width:320px;text-align:center"><div style="font-size:36px">🔒</div><h2>Locked</h2><p class="sub">Enter your PIN to open the app.</p><input id="lp" type="password" inputmode="numeric" placeholder="PIN" style="width:100%;border:1px solid var(--line);border-radius:14px;padding:13px;background:var(--card);color:var(--ink);font-size:16px;text-align:center"><div class="row"><button class="btn" id="lb">Unlock</button></div></div>';document.body.appendChild(d);$("lb").onclick=function(){sha(S.pin.s+$("lp").value).then(function(h){if(h===S.pin.h)d.remove();else toast("Wrong PIN")})}}
+function b64(u){var s="";for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s)}
+function ub64(s){return Uint8Array.from(atob(s),function(c){return c.charCodeAt(0)})}
+function dkey(pw,salt){return crypto.subtle.importKey("raw",new TextEncoder().encode(pw),"PBKDF2",false,["deriveKey"]).then(function(k){return crypto.subtle.deriveKey({name:"PBKDF2",salt:salt,iterations:200000,hash:"SHA-256"},k,{name:"AES-GCM",length:256},false,["encrypt","decrypt"])})}
+function encBk(){if(!sec())return;var pw=prompt("Choose a passphrase (at least 8 characters). You need it to restore.");if(!pw||pw.length<8)return;var salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+dkey(pw,salt).then(function(k){return crypto.subtle.encrypt({name:"AES-GCM",iv:iv},k,new TextEncoder().encode(JSON.stringify(S)))}).then(function(ct){var out="EV1."+b64(salt)+"."+b64(iv)+"."+b64(new Uint8Array(ct));navigator.clipboard.writeText(out).then(function(){toast("Encrypted backup copied")}).catch(function(){prompt("Copy your encrypted backup",out)})}).catch(function(){toast("Could not create the backup")})}
+function encRs(){if(!sec())return;var t=prompt("Paste your encrypted backup");if(!t)return;var pw=prompt("Passphrase");if(!pw)return;try{var p=t.trim().split(".");dkey(pw,ub64(p[1])).then(function(k){return crypto.subtle.decrypt({name:"AES-GCM",iv:ub64(p[2])},k,ub64(p[3]))}).then(function(b){var o=JSON.parse(new TextDecoder().decode(b));if(typeof o.xp!=="number")throw 0;S=Object.assign(S,o);save();head();render();toast("Backup restored. Reload to see custom cards.")}).catch(function(){toast("Wrong passphrase or damaged backup")})}catch(e){toast("That backup is not valid")}}
+function wipe(){if(confirm("Erase all progress and settings on this device? This cannot be undone.")){try{localStorage.removeItem("nexus-study2")}catch(e){}location.reload()}}
+function privacy(){return '<div class="card"><b>Privacy & security</b><p class="sub" style="margin:4px 0 10px">Your progress stays on this device. There are no accounts and no tracking, and no camera or biometric data is collected. Questions to the AI tutor are sent to Claude only when you use it. A PIN only stops casual access: your data is not encrypted on the device, so use the encrypted backup for sensitive copies.</p><div class="row" style="margin-top:0"><button class="btn ghost" onclick="setPin()">'+(S.pin?"Change PIN":"Set app PIN")+'</button>'+(S.pin?'<button class="btn ghost" onclick="rmPin()">Remove PIN</button>':"")+'</div><div class="row"><button class="btn ghost" onclick="encBk()">Encrypted backup</button><button class="btn ghost" onclick="encRs()">Restore</button></div><div class="row"><button class="btn bad" onclick="wipe()">Erase all my data</button></div></div>'}
+var LANGS=["Python","JavaScript","TypeScript","Java","C#","Go","Rust","Kotlin","Swift","PHP","Ruby","C++","JSON","CSV"];
+function expo(l){var q=function(s){var x=JSON.stringify(s);if(l==="PHP"||l==="Kotlin")x=x.replace(/\$/g,"\\$");if(l==="Ruby")x=x.replace(/#/g,"\\#");return x},
+R=function(f,sep){return CARDS.map(function(c){return f(q(c.t),q(c.q),q(c.a))}).join(sep||",\n")};
+switch(l){
+case"JSON":return JSON.stringify(CARDS,null,2);
+case"CSV":return "topic,question,answer\n"+CARDS.map(function(c){return [c.t,c.q,c.a].map(function(s){return '"'+s.replace(/"/g,'""')+'"'}).join(",")}).join("\n");
+case"Python":return "cards = [\n"+R(function(t,a,b){return '    {"topic": '+t+', "question": '+a+', "answer": '+b+'}'})+"\n]";
+case"JavaScript":return "const cards = [\n"+R(function(t,a,b){return '  { topic: '+t+', question: '+a+', answer: '+b+' }'})+"\n];";
+case"TypeScript":return "type Card = { topic: string; question: string; answer: string };\nconst cards: Card[] = [\n"+R(function(t,a,b){return '  { topic: '+t+', question: '+a+', answer: '+b+' }'})+"\n];";
+case"Java":return "record Card(String topic, String question, String answer) {}\nList<Card> cards = List.of(\n"+R(function(t,a,b){return '  new Card('+t+', '+a+', '+b+')'})+"\n);";
+case"C#":return "var cards = new List<(string Topic, string Question, string Answer)> {\n"+R(function(t,a,b){return '  ('+t+', '+a+', '+b+')'})+"\n};";
+case"Go":return "type Card struct{ Topic, Question, Answer string }\nvar cards = []Card{\n"+R(function(t,a,b){return '\t{Topic: '+t+', Question: '+a+', Answer: '+b+'}'})+",\n}";
+case"Rust":return "struct Card { topic: &'static str, question: &'static str, answer: &'static str }\nconst CARDS: &[Card] = &[\n"+R(function(t,a,b){return '    Card { topic: '+t+', question: '+a+', answer: '+b+' }'})+",\n];";
+case"Kotlin":return "data class Card(val topic: String, val question: String, val answer: String)\nval cards = listOf(\n"+R(function(t,a,b){return '  Card('+t+', '+a+', '+b+')'})+"\n)";
+case"Swift":return "struct Card { let topic: String; let question: String; let answer: String }\nlet cards = [\n"+R(function(t,a,b){return '  Card(topic: '+t+', question: '+a+', answer: '+b+')'})+"\n]";
+case"PHP":return "<?php\n$cards = [\n"+R(function(t,a,b){return "  ['topic' => "+t+", 'question' => "+a+", 'answer' => "+b+"]"})+"\n];";
+case"Ruby":return "cards = [\n"+R(function(t,a,b){return '  { topic: '+t+', question: '+a+', answer: '+b+' }'})+"\n]";
+default:return "struct Card { std::string topic, question, answer; };\nstd::vector<Card> cards = {\n"+R(function(t,a,b){return '  {'+t+', '+a+', '+b+'}'})+"\n};"}}
+function xs(){$("xo").value=expo($("xl").value)}
+function xc(){var v=expo($("xl").value);try{navigator.clipboard.writeText(v).then(function(){toast("Copied "+$("xl").value+" export")}).catch(function(){$("xo").select();toast("Select the text and copy it")})}catch(e){$("xo").select();toast("Select the text and copy it")}}
+function exportCard(){return '<div class="card"><b>Export your cards</b><p class="sub" style="margin:4px 0 10px">Turn your flashcards (including ones you added) into code or data. Choose a language and copy it.</p><div class="row" style="margin:0 0 10px"><select id="xl" onchange="xs()" style="flex:1;border:1px solid var(--line);border-radius:12px;padding:10px;background:var(--bg);color:var(--ink);font-size:14px">'+LANGS.map(function(l){return '<option>'+l+'</option>'}).join("")+'</select><button class="btn" style="flex:none;padding:10px 18px" onclick="xc()">Copy</button></div><textarea id="xo" readonly rows="7" style="width:100%;border:1px solid var(--line);border-radius:12px;padding:10px;background:var(--bg);color:var(--ink);font:12px/1.4 ui-monospace,Menlo,monospace;resize:vertical">'+esc(expo("Python"))+'</textarea></div>'}
+if(S.pin&&sec())lock();
+head();tabs();render();
+</script><script>
+/* BACKEND MODE: runs only on the server-hosted copy. Plan access and AI quotas are decided by the server, not by this page. */
+(function(){
+var H={"Content-Type":"application/json","x-ev":"1"},PN=["Free Explorer","Pro","Ultra","MAX"];
+function api(p,m,b){return fetch(p,{method:m||"GET",headers:H,credentials:"same-origin",body:b===undefined?undefined:JSON.stringify(b)}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok){var e=new Error(j.error||"Request failed");e.status=r.status;throw e}return j})})}
+aiOk=function(){return true};
+setPlan=function(){location.href="/pricing.html"};
+plans=function(){return '<div class="card"><b>Your plan: '+PN[S.plan||0]+'</b><p class="sub" style="margin:4px 0 12px">Your plan is verified on the server. Payments are handled by Stripe; card details never touch this app.</p><a class="btn" style="display:block;text-align:center;text-decoration:none" href="/pricing.html">Upgrade or manage plan</a></div>'};
+SM=function(h){return api("/api/ai","POST",{kind:"chat",messages:h,ctx:ctx()}).then(function(r){return{text:r.text}})};
+genQ=function(){var N=+($("gn")||{}).value||5,D=($("gd")||{}).value||"Expert",i=$("gt"),t=(i&&i.value||"").trim();if(!t||gen)return;gen=true;toast("Generating your quiz\u2026");
+api("/api/ai","POST",{kind:"quiz",topic:t,difficulty:D,count:N}).then(function(r){qz=r.questions.map(function(x){return{t:"AI quiz",q:x.q,o:x.o,a:x.a}});qi=0;qs=0;qa=null;qdone=false;gen=false;render()}).catch(function(e){gen=false;toast(e.message||"Could not generate a quiz")})};
+var _s=save,tm;
+function push(){var d=Object.assign({},S);delete d.pin;api("/api/progress","PUT",{data:d}).catch(function(){})}
+save=function(){_s();clearTimeout(tm);tm=setTimeout(push,2000)};
+api("/api/me").then(function(m){S.plan=m.entitlement.planIndex;S.au={d:ds(Date.now()),n:m.usage.aiToday};_s();render();
+return api("/api/progress")}).then(function(r){if(r.data&&r.data.xp>S.xp){var keep=S.pin,pl=S.plan;S=Object.assign(S,r.data);if(keep)S.pin=keep;S.plan=pl;_s();head();render()}}).catch(function(e){if(e&&e.status===401)location.href="/"});
+render();
+})();
+</script>
+</body></html>
